@@ -35,7 +35,7 @@ def _verify_kalshi_signature(
     pub.verify(
         base64.b64decode(sig_b64),
         expected,
-        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
         hashes.SHA256(),
     )
 
@@ -146,7 +146,6 @@ async def test_place_order_signs_post_with_correct_path_and_body(
         "action": "buy",
         "type": "limit",
         "count": 1,
-        "time_in_force": "GTC",
         "yes_price": 1,
     }
     _verify_kalshi_signature(pub, req, "/trade-api/v2/portfolio/orders")

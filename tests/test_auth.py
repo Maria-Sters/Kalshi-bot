@@ -78,7 +78,7 @@ def test_sign_then_verify_with_public_key(rsa_keypair: tuple[bytes, rsa.RSAPubli
     pub.verify(
         sig,
         msg,
-        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
         hashes.SHA256(),
     )
 
@@ -95,7 +95,7 @@ def test_tampered_message_fails_verification(rsa_keypair: tuple[bytes, rsa.RSAPu
         pub.verify(
             sig,
             tampered,
-            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
             hashes.SHA256(),
         )
 
@@ -113,7 +113,7 @@ def test_tampered_signature_fails_verification(rsa_keypair: tuple[bytes, rsa.RSA
         pub.verify(
             bytes(sig),
             msg,
-            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
             hashes.SHA256(),
         )
 
@@ -143,6 +143,6 @@ def test_two_signatures_for_same_input_differ_due_to_salt(
     h2 = signer.sign("GET", "/x", timestamp_ms=1)
     assert h1.signature != h2.signature
     msg = canonical_string(1, "GET", "/x")
-    pad = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size)
+    pad = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH)
     pub.verify(base64.b64decode(h1.signature), msg, pad, hashes.SHA256())
     pub.verify(base64.b64decode(h2.signature), msg, pad, hashes.SHA256())

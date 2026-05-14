@@ -130,7 +130,6 @@ class KalshiREST:
             "action": action,
             "type": "limit",
             "count": count,
-            "time_in_force": "GTC",
         }
         if side == "yes":
             body["yes_price"] = price_cents

@@ -62,7 +62,7 @@ class KalshiSigner:
         message = canonical_string(ts, method, path)
         sig = self._key.sign(
             message,
-            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
             hashes.SHA256(),
         )
         return SignedHeaders(

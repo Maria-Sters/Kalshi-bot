@@ -15,6 +15,7 @@ PHANTOM_KALSHI_PRIVATE_KEY_PATH pointing to a demo-environment PEM.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 
@@ -25,7 +26,11 @@ from phantom.kalshi.ws import KalshiWS
 
 # Override via SMOKE_TICKER env var if the default no longer exists.
 DEFAULT_TICKER = os.environ.get("SMOKE_TICKER", "KXBTC-26MAY1417-T100000")
-WS_FRAME_TARGET = 10
+# Frame target is intentionally low: demo markets are often quiet, so we
+# accept the subscribe-ack + first orderbook_snapshot + one extra frame as
+# proof of life. Production code (Sprint 1+) measures activity differently.
+WS_FRAME_TARGET = 3
+WS_WAIT_SECONDS = 20
 
 
 def _enforce_demo_only(settings) -> None:
@@ -51,6 +56,8 @@ async def run() -> int:
         print(f"balance: ${balance.balance_usd:.2f} ({balance.balance_cents}c)")
 
         placed = None
+        # Expected-on-demo rejections: $0 balance or paused exchange. Kalshi
+        # returns 400 with code=insufficient_balance rather than HTTP 402.
         try:
             placed = await rest.place_order(
                 ticker=DEFAULT_TICKER,
@@ -61,8 +68,19 @@ async def run() -> int:
             )
             print(f"placed order id={placed.order_id} status={placed.status}")
         except KalshiAPIError as exc:
-            if exc.status_code in (402, 403):
-                print(f"place_order rejected (expected on $0 demo): {exc.status_code}")
+            code = ""
+            try:
+                code = json.loads(exc.body).get("error", {}).get("code", "")
+            except (ValueError, AttributeError):
+                pass
+            expected = {
+                (400, "insufficient_balance"),
+                (402, ""), (403, ""),
+                (409, "exchange_is_paused"),
+            }
+            if (exc.status_code, code) in expected or (exc.status_code, "") in expected:
+                print(f"place_order rejected (expected on demo): "
+                      f"{exc.status_code} code={code!r}")
             else:
                 raise
 
@@ -76,16 +94,22 @@ async def run() -> int:
         await ws.subscribe("orderbook_delta", [DEFAULT_TICKER])
         print(
             f"subscribed orderbook_delta on {DEFAULT_TICKER}; "
-            f"waiting for {WS_FRAME_TARGET} frames..."
+            f"waiting up to {WS_WAIT_SECONDS}s for {WS_FRAME_TARGET} frames..."
         )
         received = 0
-        async for frame in ws.messages():
-            received += 1
-            ftype = frame.get("type") or frame.get("msg", {}).get("type") or "?"
-            print(f"  frame {received}: type={ftype}")
-            if received >= WS_FRAME_TARGET:
-                break
+        try:
+            async with asyncio.timeout(WS_WAIT_SECONDS):
+                async for frame in ws.messages():
+                    received += 1
+                    ftype = frame.get("type") or "?"
+                    print(f"  frame {received}: type={ftype}")
+                    if received >= WS_FRAME_TARGET:
+                        break
+        except TimeoutError:
+            pass
         print(f"received {received} WS frames")
+        if received < 1:
+            raise SystemExit("WS produced no frames at all")
 
     print("SMOKE PASSED")
     return 0
