@@ -40,6 +40,46 @@ def first_tick_skip(frame: Frame, state: ConnectionState) -> Frame | Rejected:
     return frame
 
 
+def stale_tick_guard(
+    frame: Frame,
+    baseline_cents: int,
+    *,
+    max_delta_cents: int,
+) -> Frame | Rejected:
+    """L3: reject ticks whose mid drifts more than `max_delta_cents` from baseline.
+
+    Baselines are POOL-WIDE per market (typically established by L1 warmup,
+    one value per market shared across all connections). A slow connection
+    must not compare ticks to its own laggy view — that defeats the purpose
+    of the consensus baseline.
+
+    Non-tick frames pass through unconditionally. Frames with no observable
+    mid (yes_bid/yes_ask missing or non-numeric) pass through because we
+    cannot evaluate them — downstream filters or dedupe handle these.
+
+    The comparison is symmetric: a tick at `baseline - max_delta - 1` is
+    rejected just as a tick at `baseline + max_delta + 1` is. A tick whose
+    delta equals `max_delta_cents` exactly is accepted (inclusive bound).
+
+    Pure function — no state, no I/O. The caller (Pool) supplies the
+    baseline for this frame's market.
+    """
+    if not frame.is_tick:
+        return frame
+    mid = frame.mid_price_cents
+    if mid is None:
+        return frame
+    delta = abs(mid - baseline_cents)
+    if delta > max_delta_cents:
+        return Rejected(
+            conn_id=frame.conn_id,
+            received_at=frame.received_at,
+            reason=RejectionReason.STALE,
+            detail=f"delta={delta}c baseline={baseline_cents}c max={max_delta_cents}c",
+        )
+    return frame
+
+
 @dataclass(frozen=True, slots=True)
 class WarmupResult:
     """Outcome of the L1 warmup quality gate for a trading window.

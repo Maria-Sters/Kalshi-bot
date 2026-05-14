@@ -20,6 +20,7 @@ import os
 import sys
 
 from phantom.auth import KalshiSigner
+from phantom.clock import check_clock_drift
 from phantom.config import Env, load
 from phantom.kalshi.rest import KalshiAPIError, KalshiREST
 from phantom.kalshi.ws import KalshiWS
@@ -48,6 +49,9 @@ async def run() -> int:
     settings = load()
     configure_logging(level=settings.log_level)
     _enforce_demo_only(settings)
+
+    drift = await check_clock_drift(settings.rest_base)
+    print(f"clock drift: {drift:+.2f}s (within tolerance)")
 
     signer = KalshiSigner(settings.kalshi_api_key_id, settings.private_key_pem())
     kid_preview = f"{settings.kalshi_api_key_id[:8]}…"
