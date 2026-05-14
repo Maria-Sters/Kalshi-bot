@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+import pytest
+
+from phantom.strategy import (
+    EnterLimit,
+    ExternalSnapshot,
+    Fill,
+    MarketView,
+    NoOp,
+    OrderRejected,
+    PositionView,
+    Tick,
+    Type1BtcWindowOpen,
+    WindowClose,
+    WindowOpen,
+)
+
+# A KXBTC ticker we'll re-use. Threshold $90,000 makes the margin math easy.
+TICKER = "KXBTC-26MAY1417-T90000.00"
+THRESHOLD = 90000.0
+
+
+def _view(
+    *,
+    yes_bid: int | None = 50,
+    yes_ask: int | None = 51,
+    external_price: float = THRESHOLD,
+    external_healthy: bool = True,
+    position: PositionView | None = None,
+    ticker: str = TICKER,
+) -> MarketView:
+    return MarketView(
+        market_ticker=ticker,
+        yes_bid_cents=yes_bid,
+        yes_ask_cents=yes_ask,
+        window_open_at=0.0,
+        window_close_at=3600.0,
+        now=0.0,
+        recent_kalshi_ticks=(),
+        external=ExternalSnapshot(
+            price=external_price, ts=0.0, recent_prices=(),
+            disagreement_bps=0, healthy=external_healthy,
+        ),
+        position=position,
+    )
+
+
+def _open(market_ticker: str = TICKER) -> WindowOpen:
+    return WindowOpen(market_ticker=market_ticker, window_open_at=0.0, window_close_at=3600.0)
+
+
+# -------------------- happy-path entries --------------------
+
+def test_btc_well_above_threshold_enters_yes() -> None:
+    """BTC $94,500 vs threshold $90,000 (+5% margin) -> high P(YES) -> buy YES at ask."""
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view(yes_bid=50, yes_ask=51, external_price=94_500.0)
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.side == "yes"
+    assert a.action == "buy"
+    assert a.price_cents == 51       # yes_ask
+    assert a.count == 1
+    assert a.client_order_id.startswith("t1-")
+    assert strat.decision_count == 1
+
+
+def test_btc_well_below_threshold_enters_no() -> None:
+    """BTC $85,500 vs threshold $90,000 (-5% margin) -> high P(NO) -> buy NO."""
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view(yes_bid=50, yes_ask=51, external_price=85_500.0)
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.side == "no"
+    assert a.action == "buy"
+    # NO ask = 100 - yes_bid = 100 - 50 = 50
+    assert a.price_cents == 50
+
+
+# -------------------- entry gates (skips) --------------------
+
+def test_skip_when_ticker_unparseable() -> None:
+    strat = Type1BtcWindowOpen()
+    view = _view(ticker="NOT-A-BTC-TICKER")
+    actions = strat.on_event(WindowOpen(
+        market_ticker="NOT-A-BTC-TICKER", window_open_at=0.0, window_close_at=1.0,
+    ), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], NoOp)
+    assert "unparseable_ticker" in actions[0].reason
+    assert strat.skip_count == 1
+    assert strat.decision_count == 0
+
+
+def test_skip_when_external_unhealthy() -> None:
+    strat = Type1BtcWindowOpen()
+    view = _view(external_healthy=False, external_price=95_000.0)
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "external_unhealthy" in actions[0].reason
+
+
+def test_skip_when_external_too_close_to_threshold() -> None:
+    """BTC within 0.5% of threshold = coinflip territory."""
+    strat = Type1BtcWindowOpen(min_external_margin_pct=0.005)
+    # 0.2% above — within the 0.5% buffer.
+    view = _view(external_price=THRESHOLD * 1.002)
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "too_close_to_threshold" in actions[0].reason
+
+
+def test_skip_when_spread_too_wide() -> None:
+    """Spread > max_spread_cents -> refuse to cross."""
+    strat = Type1BtcWindowOpen(max_spread_cents=5)
+    view = _view(yes_bid=40, yes_ask=60, external_price=94_500.0)  # 20c spread
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "spread_too_wide" in actions[0].reason
+
+
+def test_skip_when_entry_above_85c_cap() -> None:
+    """Playbook rule: never enter above 85c, even with a clear edge."""
+    strat = Type1BtcWindowOpen(max_entry_price_cents=85, max_spread_cents=2)
+    # YES ask at 90c -> above cap.
+    view = _view(yes_bid=89, yes_ask=90, external_price=99_000.0)
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "entry_above_cap" in actions[0].reason
+
+
+def test_skip_when_confidence_below_required_wr() -> None:
+    """Low slope -> low confidence -> can't beat the breakeven WR."""
+    strat = Type1BtcWindowOpen(
+        confidence_slope=0.5,  # very low slope: 5% margin -> ~52.5% conf
+        max_spread_cents=2,
+    )
+    # 5% margin + low slope = confidence ~52.5%. Entry at 60c requires WR ~62.5%. Skip.
+    view = _view(yes_bid=59, yes_ask=60, external_price=THRESHOLD * 1.05)
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "confidence_below_required_wr" in actions[0].reason
+
+
+def test_skip_when_no_yes_bid_for_no_side() -> None:
+    """Buying NO requires yes_bid (NO ask = 100 - yes_bid). Missing bid -> skip."""
+    strat = Type1BtcWindowOpen()
+    view = _view(yes_bid=None, yes_ask=50, external_price=85_500.0)
+    actions = strat.on_event(_open(), view)
+    assert isinstance(actions[0], NoOp)
+    assert "no_yes_bid_for_no_side" in actions[0].reason
+
+
+# -------------------- ticks and other events --------------------
+
+def test_tick_event_returns_empty_tuple() -> None:
+    """Type 1 ignores mid-window tick events entirely."""
+    strat = Type1BtcWindowOpen()
+    view = _view()
+    actions = strat.on_event(
+        Tick(market_ticker=TICKER, ts=1.0, sequence=1, yes_bid_cents=50, yes_ask_cents=51),
+        view,
+    )
+    assert actions == ()
+
+
+def test_order_rejected_records_skip_and_emits_noop() -> None:
+    strat = Type1BtcWindowOpen()
+    view = _view()
+    actions = strat.on_event(
+        OrderRejected(
+            client_order_id="cid", market_ticker=TICKER,
+            reason="insufficient_balance", raw_message="...", ts=1.0,
+        ),
+        view,
+    )
+    assert len(actions) == 1
+    assert isinstance(actions[0], NoOp)
+    assert "insufficient_balance" in actions[0].reason
+    assert strat.skip_count == 1
+
+
+# -------------------- fill + exit planning --------------------
+
+def test_fill_plans_exit_at_target() -> None:
+    """When the entry fills, plan one sell at target_exit_cents."""
+    strat = Type1BtcWindowOpen(target_exit_cents=75)  # exit early instead of full resolution
+    view = _view()
+    fill = Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side="yes", price_cents=40, count=1, ts=1.0,
+    )
+    actions = strat.on_event(fill, view)
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.action == "sell"
+    assert a.side == "yes"
+    assert a.price_cents == 75
+    assert a.count == 1
+    # State updated.
+    assert strat.open_position is not None
+    assert strat.open_position.exit_order_placed is True
+
+
+def test_fill_no_side_plans_exit_at_complement() -> None:
+    """For a NO position, exit price = 100 - target."""
+    strat = Type1BtcWindowOpen(target_exit_cents=80)
+    view = _view()
+    fill = Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side="no", price_cents=40, count=1, ts=1.0,
+    )
+    actions = strat.on_event(fill, view)
+    assert isinstance(actions[0], EnterLimit)
+    assert actions[0].side == "no"
+    assert actions[0].action == "sell"
+    assert actions[0].price_cents == 20  # 100 - 80
+
+
+def test_fill_with_target_100_does_not_emit_exit_order() -> None:
+    """target_exit_cents=100 means hold to resolution; runner handles it."""
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view()
+    fill = Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side="yes", price_cents=40, count=1, ts=1.0,
+    )
+    actions = strat.on_event(fill, view)
+    assert actions == ()
+    # But state is still tracked.
+    assert strat.open_position is not None
+    assert strat.open_position.exit_order_placed is False
+
+
+def test_second_partial_fill_aggregates_count_no_new_exit() -> None:
+    """Partial fills accumulate; we don't re-plan the exit on each."""
+    strat = Type1BtcWindowOpen(target_exit_cents=75)
+    view = _view()
+    fill1 = Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side="yes", price_cents=40, count=2, ts=1.0,
+    )
+    strat.on_event(fill1, view)  # plans exit for count=2
+    fill2 = Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side="yes", price_cents=40, count=3, ts=1.1,
+    )
+    actions = strat.on_event(fill2, view)
+    # No new exit; state count incremented.
+    assert actions == ()
+    assert strat.open_position is not None
+    assert strat.open_position.count == 5
+
+
+# -------------------- window-close + report --------------------
+
+def test_window_close_clears_position_and_returns_report() -> None:
+    strat = Type1BtcWindowOpen()
+    view = _view(external_price=95_000.0)
+    strat.on_event(_open(), view)  # one decision
+    strat.on_event(Fill(
+        order_id="o", client_order_id="c", market_ticker=TICKER,
+        side="yes", price_cents=51, count=1, ts=1.0,
+    ), view)
+    # Close
+    actions = strat.on_event(WindowClose(market_ticker=TICKER, closed_at=3600.0), view)
+    assert actions == ()
+    report = strat.on_window_close(view)
+    assert report.market_ticker == TICKER
+    assert report.decisions == 1
+    assert report.notes["position_open"] == "0"  # cleared by WindowClose
+
+
+def test_window_close_report_when_no_decisions() -> None:
+    strat = Type1BtcWindowOpen()
+    report = strat.on_window_close(_view())
+    assert report.decisions == 0
+    assert report.skips == 0
+
+
+# -------------------- constructor validation --------------------
+
+def test_constructor_rejects_max_entry_out_of_range() -> None:
+    with pytest.raises(ValueError, match="max_entry_price_cents"):
+        Type1BtcWindowOpen(max_entry_price_cents=0)
+    with pytest.raises(ValueError, match="max_entry_price_cents"):
+        Type1BtcWindowOpen(max_entry_price_cents=100)
+
+
+def test_constructor_rejects_negative_margin() -> None:
+    with pytest.raises(ValueError, match="min_external_margin_pct"):
+        Type1BtcWindowOpen(min_external_margin_pct=-0.01)
+
+
+def test_constructor_rejects_zero_size() -> None:
+    with pytest.raises(ValueError, match="size_per_entry"):
+        Type1BtcWindowOpen(size_per_entry=0)
+
+
+def test_constructor_rejects_invalid_target_exit() -> None:
+    with pytest.raises(ValueError, match="target_exit_cents"):
+        Type1BtcWindowOpen(target_exit_cents=0)
+    with pytest.raises(ValueError, match="target_exit_cents"):
+        Type1BtcWindowOpen(target_exit_cents=101)
+
+
+# -------------------- conforms to Strategy Protocol --------------------
+
+def test_type1_satisfies_strategy_protocol() -> None:
+    """Runtime check: Type1BtcWindowOpen is a Strategy."""
+    from phantom.strategy import Strategy
+    strat = Type1BtcWindowOpen()
+    assert isinstance(strat, Strategy)
+
+
+def test_type1_name_attribute() -> None:
+    assert Type1BtcWindowOpen.name == "type1_btc_window_open"

@@ -17,12 +17,18 @@ class EnterLimit:
     `client_order_id` must be set by the strategy so the runner can
     correlate the resulting `Fill` event back to this action. The same
     cid replayed in backtest produces deterministic correlation.
+
+    `action` selects entry ("buy") or exit ("sell"). Opening a position
+    is `action="buy"`; scaling out of a position uses `action="sell"`
+    on the same `side` (Kalshi's CLOB accepts limit-sell orders that
+    close existing contracts at the limit price).
     """
     market_ticker: str
     side: Literal["yes", "no"]
     price_cents: int
     count: int
     client_order_id: str
+    action: Literal["buy", "sell"] = "buy"
 
 
 @dataclass(frozen=True, slots=True)
