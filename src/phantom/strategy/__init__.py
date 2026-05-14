@@ -31,6 +31,14 @@ from phantom.strategy.events import (
     WindowClose,
     WindowOpen,
 )
+from phantom.strategy.scenarios import (
+    ScenarioCase,
+    ScenarioReport,
+    ScenarioResult,
+    default_btc_suite,
+    format_report,
+    run_suite,
+)
 from phantom.strategy.tickers import BtcThresholdTicker, parse_btc_threshold
 from phantom.strategy.type1_btc_open import Type1BtcWindowOpen
 from phantom.strategy.view import (
@@ -53,6 +61,9 @@ __all__ = [
     "OrderRejected",
     "PositionView",
     "ReplaceOrder",
+    "ScenarioCase",
+    "ScenarioReport",
+    "ScenarioResult",
     "SkipReason",
     "Strategy",
     "StrategyReport",
@@ -61,7 +72,10 @@ __all__ = [
     "Type1BtcWindowOpen",
     "WindowClose",
     "WindowOpen",
+    "default_btc_suite",
     "expected_value_cents",
+    "format_report",
     "parse_btc_threshold",
     "required_win_rate",
+    "run_suite",
 ]
