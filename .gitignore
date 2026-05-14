@@ -1,8 +1,18 @@
 # env / secrets
 .env
 .env.local
+.env.*
+.envrc
 *.pem
 *.key
+*.p8
+*.p12
+*.pfx
+*.crt
+id_rsa*
+id_ed25519*
+id_ecdsa*
+credentials.json
 secrets/
 keys/
 
@@ -32,6 +42,9 @@ logs/
 # OS
 .DS_Store
 Thumbs.db
+
+# Office lock files (Word/Excel/PowerPoint open-file owner lock)
+~$*
 
 # IDE
 .vscode/

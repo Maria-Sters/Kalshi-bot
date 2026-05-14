@@ -38,6 +38,7 @@ class KalshiWS:
             open_timeout=10,
             ping_interval=20,
             ping_timeout=20,
+            ssl=True,
         )
         return self
 
