@@ -10,6 +10,9 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
 from phantom.auth import KalshiSigner
+from phantom.logging import get_logger
+
+log = get_logger(__name__)
 
 
 class KalshiWS:
@@ -31,6 +34,7 @@ class KalshiWS:
 
     async def __aenter__(self) -> KalshiWS:
         signed = self._signer.sign("GET", self._path)
+        log.debug("ws_connect_attempt", url=self._url, path=self._path)
         self._conn = await websockets.connect(
             self._url,
             additional_headers=signed.as_dict(),
@@ -40,12 +44,14 @@ class KalshiWS:
             ping_timeout=20,
             ssl=True,
         )
+        log.info("ws_connected", url=self._url)
         return self
 
     async def __aexit__(self, *exc: object) -> None:
         if self._conn is not None:
             await self._conn.close()
             self._conn = None
+            log.info("ws_closed", url=self._url)
 
     async def subscribe(self, channel: str, market_tickers: list[str]) -> int:
         if self._conn is None:
@@ -58,6 +64,10 @@ class KalshiWS:
             "params": {"channels": [channel], "market_tickers": market_tickers},
         }
         await self._conn.send(json.dumps(payload))
+        log.debug(
+            "ws_subscribed",
+            channel=channel, ticker_count=len(market_tickers), sub_id=msg_id,
+        )
         return msg_id
 
     async def messages(self) -> AsyncIterator[dict[str, Any]]:
@@ -69,8 +79,10 @@ class KalshiWS:
                 try:
                     yield json.loads(text)
                 except json.JSONDecodeError as exc:
+                    log.error("ws_non_json_frame", preview=text[:200])
                     raise RuntimeError(f"WS sent non-JSON frame: {text[:200]!r}") from exc
         except ConnectionClosed as exc:
+            log.warning("ws_closed_during_recv", code=exc.code, reason=str(exc.reason))
             raise RuntimeError(
                 f"WS closed before reaching frame target: code={exc.code} reason={exc.reason!r}"
             ) from exc

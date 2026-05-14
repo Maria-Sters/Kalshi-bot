@@ -23,6 +23,7 @@ from phantom.auth import KalshiSigner
 from phantom.config import Env, load
 from phantom.kalshi.rest import KalshiAPIError, KalshiREST
 from phantom.kalshi.ws import KalshiWS
+from phantom.logging import configure_logging
 
 # Override via SMOKE_TICKER env var if the default no longer exists.
 DEFAULT_TICKER = os.environ.get("SMOKE_TICKER", "KXBTC-26MAY1417-T100000")
@@ -45,6 +46,7 @@ def _enforce_demo_only(settings) -> None:
 
 async def run() -> int:
     settings = load()
+    configure_logging(level=settings.log_level)
     _enforce_demo_only(settings)
 
     signer = KalshiSigner(settings.kalshi_api_key_id, settings.private_key_pem())

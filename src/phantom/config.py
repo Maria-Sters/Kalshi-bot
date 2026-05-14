@@ -54,6 +54,20 @@ class Settings(BaseSettings):
             raise FileNotFoundError(f"Kalshi private key not found at {path}")
         return path.read_bytes()
 
+    def __repr__(self) -> str:
+        kid = self.kalshi_api_key_id
+        kid_masked = f"{kid[:8]}…{kid[-4:]}" if len(kid) >= 12 else "<short>"
+        anth = "set" if self.anthropic_api_key is not None else "unset"
+        return (
+            f"Settings(env={self.env.value!r}, "
+            f"kalshi_api_key_id={kid_masked!r}, "
+            f"kalshi_private_key_path=<redacted>, "
+            f"anthropic_api_key=<{anth}>, "
+            f"log_level={self.log_level!r})"
+        )
+
+    __str__ = __repr__
+
 
 def load() -> Settings:
     return Settings()  # type: ignore[call-arg]
