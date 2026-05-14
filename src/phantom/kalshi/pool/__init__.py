@@ -21,12 +21,16 @@ from phantom.kalshi.pool.frame import (
 )
 from phantom.kalshi.pool.pool import Pool, PoolConnectionFactory, PoolMetrics
 from phantom.kalshi.pool.reaper import Reaper, ReaperDecision
+from phantom.kalshi.pool.recorder import SCHEMA as RECORDER_SCHEMA
+from phantom.kalshi.pool.recorder import ParquetRecorder
 
 __all__ = [
+    "RECORDER_SCHEMA",
     "AcceptedTick",
     "ConnectionState",
     "Frame",
     "ManagedConnection",
+    "ParquetRecorder",
     "Pool",
     "PoolConfig",
     "PoolConnectionFactory",

@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-settings>=2.3",
     "structlog>=24.1",
     "orjson>=3.10",
+    "pyarrow>=17.0",
 ]
 
 [dependency-groups]
