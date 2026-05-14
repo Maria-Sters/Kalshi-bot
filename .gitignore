@@ -1,0 +1,42 @@
+# env / secrets
+.env
+.env.local
+*.pem
+*.key
+secrets/
+keys/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv-*/
+.python-version
+
+# tooling
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# data / state — never commit
+data/
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite-journal
+*.parquet
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# build artifacts
+dist/
+build/
