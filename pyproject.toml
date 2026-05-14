@@ -13,6 +13,7 @@ dependencies = [
     "structlog>=24.1",
     "orjson>=3.10",
     "pyarrow>=17.0",
+    "duckdb>=1.0",
 ]
 
 [dependency-groups]

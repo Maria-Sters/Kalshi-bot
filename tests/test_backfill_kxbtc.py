@@ -1,0 +1,194 @@
+"""Tests for the KXBTC backfill orchestration.
+
+Live Kalshi API calls are NOT made — the HistoricalRouter is mocked. The
+focus is on the DuckDB plumbing: chunking, idempotency, resume logic.
+"""
+from __future__ import annotations
+
+# Import the backfill module functions. The script is in scripts/ which is
+# not a package, so import via the file path.
+import importlib.util
+from pathlib import Path
+
+from phantom.kalshi.historical import Trade
+
+
+def _load_backfill_module():
+    """Dynamically import scripts/backfill_kxbtc.py.
+
+    The script lives outside the package tree so we can't `import` it
+    normally. We register it in `sys.modules` BEFORE exec_module so
+    @dataclass introspection of the module's globals works correctly
+    (dataclasses.py looks up cls.__module__ in sys.modules).
+    """
+    import sys
+    here = Path(__file__).parent.parent / "scripts" / "backfill_kxbtc.py"
+    spec = importlib.util.spec_from_file_location("backfill_kxbtc", here)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["backfill_kxbtc"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bf = _load_backfill_module()
+
+
+def test_plan_chunks_splits_range_into_days() -> None:
+    chunks = bf.plan_chunks(
+        "M", start_ms=0, end_ms=(3 * 86400 - 1) * 1000, chunk_seconds=86400,
+    )
+    assert len(chunks) == 3
+    assert chunks[0].start_ms == 0
+    assert chunks[-1].end_ms == (3 * 86400 - 1) * 1000
+
+
+def test_plan_chunks_empty_when_start_equals_end() -> None:
+    assert bf.plan_chunks("M", 1000, 1000) == []
+
+
+def test_plan_chunks_empty_when_start_after_end() -> None:
+    assert bf.plan_chunks("M", 2000, 1000) == []
+
+
+def test_plan_chunks_resume_skips_already_fetched() -> None:
+    """When last_fetched_ms is set, chunks before it are skipped."""
+    chunks = bf.plan_chunks(
+        "M", start_ms=0, end_ms=(3 * 86400) * 1000,
+        chunk_seconds=86400,
+        last_fetched_ms=(2 * 86400) * 1000,
+    )
+    # Resume from the 2-day mark onwards.
+    assert all(c.start_ms >= (2 * 86400) * 1000 for c in chunks)
+
+
+def test_plan_chunks_resume_past_end_returns_empty() -> None:
+    chunks = bf.plan_chunks(
+        "M", start_ms=0, end_ms=100,
+        last_fetched_ms=10_000,
+    )
+    assert chunks == []
+
+
+def test_open_duckdb_creates_schema(tmp_path: Path) -> None:
+    db_path = tmp_path / "test.duckdb"
+    conn = bf.open_duckdb(db_path)
+    try:
+        tables = conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+        ).fetchall()
+        names = {t[0] for t in tables}
+        assert "trades" in names
+        assert "backfill_progress" in names
+    finally:
+        conn.close()
+
+
+def test_insert_trades_basic(tmp_path: Path) -> None:
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        trades = [
+            Trade(ticker="M", ts_ms=1, price_cents=50, count=1, taker_side="yes"),
+            Trade(ticker="M", ts_ms=2, price_cents=51, count=1, taker_side="yes"),
+        ]
+        n = bf.insert_trades(conn, trades)
+        assert n == 2
+        count = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+        assert count == 2
+    finally:
+        conn.close()
+
+
+def test_insert_trades_idempotent_on_duplicate(tmp_path: Path) -> None:
+    """Re-inserting the same trade should not double-count."""
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        t = Trade(ticker="M", ts_ms=1, price_cents=50, count=1, taker_side="yes")
+        bf.insert_trades(conn, [t])
+        n_second = bf.insert_trades(conn, [t])
+        assert n_second == 0
+        count = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+        assert count == 1
+    finally:
+        conn.close()
+
+
+def test_insert_trades_empty_returns_zero(tmp_path: Path) -> None:
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        assert bf.insert_trades(conn, []) == 0
+    finally:
+        conn.close()
+
+
+def test_progress_upsert_then_read(tmp_path: Path) -> None:
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        assert bf.get_last_fetched_ms(conn, "M") is None
+        bf.upsert_progress(conn, "M", 12345)
+        assert bf.get_last_fetched_ms(conn, "M") == 12345
+        bf.upsert_progress(conn, "M", 99999)  # update existing
+        assert bf.get_last_fetched_ms(conn, "M") == 99999
+    finally:
+        conn.close()
+
+
+class _FakeRouter:
+    def __init__(self, trades_per_call: list[list[Trade]]) -> None:
+        self._trades = list(trades_per_call)
+        self.call_count = 0
+
+    async def get_trades(self, ticker: str, start_ms: int, end_ms: int) -> list[Trade]:
+        if self.call_count >= len(self._trades):
+            return []
+        out = self._trades[self.call_count]
+        self.call_count += 1
+        return out
+
+
+async def test_backfill_one_ticker_writes_and_records_progress(tmp_path: Path) -> None:
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        router = _FakeRouter([
+            [Trade("M", 1, 50, 1, "yes")],
+            [Trade("M", 86_400_001, 51, 1, "yes")],
+        ])
+        n = await bf.backfill_one_ticker(
+            router, conn, "M",
+            start_ms=0, end_ms=2 * 86400 * 1000, chunk_seconds=86400,
+        )
+        assert n == 2
+        count = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+        assert count == 2
+        # Progress should record the last fetched chunk's end.
+        last = bf.get_last_fetched_ms(conn, "M")
+        assert last is not None and last > 0
+    finally:
+        conn.close()
+
+
+async def test_backfill_skips_already_done(tmp_path: Path) -> None:
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        bf.upsert_progress(conn, "M", 1_000_000_000)
+        router = _FakeRouter([[Trade("M", 1, 50, 1, "yes")]])
+        n = await bf.backfill_one_ticker(
+            router, conn, "M",
+            start_ms=0, end_ms=500_000_000, chunk_seconds=86400,
+        )
+        assert n == 0
+        assert router.call_count == 0  # no router calls — already up to date
+    finally:
+        conn.close()
+
+
+def test_parse_args_defaults() -> None:
+    args = bf._parse_args([])
+    assert args.series == "KXBTC"
+    assert args.months == 18
+
+
+def test_parse_args_custom() -> None:
+    args = bf._parse_args(["--series", "KXSPX", "--months", "6"])
+    assert args.series == "KXSPX"
+    assert args.months == 6

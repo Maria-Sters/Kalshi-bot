@@ -1,0 +1,249 @@
+"""Historical-vs-live routing for Kalshi trade data.
+
+Kalshi splits trade history at a rolling ~3-month cutoff. Markets and trades
+older than the cutoff move from `/markets/trades` (live) to
+`/historical/trades` (archive). Anything that straddles the cutoff has to
+query both and merge.
+
+This module abstracts the routing so callers (backfill scripts, backtest
+harnesses) say "give me trades for ticker X between timestamps A and B"
+and never have to think about which endpoint serves which range.
+"""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC
+from typing import Any, Literal
+
+from phantom.kalshi.rest import KalshiAPIError, KalshiREST
+from phantom.logging import get_logger
+
+log = get_logger(__name__)
+
+
+DEFAULT_CUTOFF_DAYS = 90
+TradeSide = Literal["yes", "no"]
+
+
+@dataclass(frozen=True, slots=True)
+class Trade:
+    """Normalized trade — same shape regardless of which endpoint served it."""
+
+    ticker: str
+    ts_ms: int           # UTC milliseconds
+    price_cents: int     # 1..99
+    count: int           # number of contracts
+    taker_side: TradeSide
+
+    @property
+    def ts_seconds(self) -> float:
+        return self.ts_ms / 1000.0
+
+
+def _parse_trade(raw: dict[str, Any], default_ticker: str) -> Trade | None:
+    """Best-effort projection of a Kalshi trade dict into our Trade type.
+
+    Returns None if essential fields are missing. The live and historical
+    endpoints have slightly different shapes; we tolerate both:
+
+    Live shape (typical):
+        {"ticker": "...", "trade_id": "...", "yes_price": 50, "no_price": 50,
+         "count": 1, "created_time": "2026-05-14T17:00:00Z", "taker_side": "yes"}
+
+    Historical shape (some fields may be ms timestamps instead of ISO):
+        {"ticker": "...", "ts_ms": 1715702400000, "price": 50, "count": 1,
+         "side": "yes"}
+    """
+    ticker = str(raw.get("ticker") or default_ticker)
+
+    # Timestamp: prefer explicit ms, else parse created_time ISO.
+    ts_ms = raw.get("ts_ms")
+    if ts_ms is None:
+        created = raw.get("created_time")
+        if isinstance(created, str):
+            import email.utils
+            from datetime import datetime
+            try:
+                if created.endswith("Z"):
+                    dt = datetime.fromisoformat(created[:-1] + "+00:00")
+                else:
+                    dt = datetime.fromisoformat(created)
+                ts_ms = int(dt.astimezone(UTC).timestamp() * 1000)
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(created)
+                    ts_ms = int(dt.timestamp() * 1000)
+                except (TypeError, ValueError):
+                    return None
+    if ts_ms is None:
+        return None
+
+    # Price: yes_price preferred; fall back to price (historical) or no_price (sell side).
+    price = raw.get("yes_price")
+    if price is None:
+        price = raw.get("price")
+    if price is None:
+        no_price = raw.get("no_price")
+        if no_price is not None:
+            price = 100 - int(no_price)
+    if price is None:
+        return None
+
+    count = raw.get("count")
+    if count is None:
+        return None
+
+    side = raw.get("taker_side") or raw.get("side") or "yes"
+    if side not in ("yes", "no"):
+        side = "yes"
+
+    try:
+        return Trade(
+            ticker=ticker,
+            ts_ms=int(ts_ms),
+            price_cents=int(price),
+            count=int(count),
+            taker_side=side,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+class HistoricalRouter:
+    """Decides which Kalshi endpoint to query for a given time range.
+
+    Cutoff: trades older than `cutoff_days` (default 90) live on the
+    historical endpoint. Trades newer than that live on the live endpoint.
+    Ranges that straddle the cutoff query both endpoints and merge.
+
+    The clock is injectable so tests can pin "now" to a deterministic value.
+    """
+
+    def __init__(
+        self,
+        rest: KalshiREST,
+        *,
+        cutoff_days: int = DEFAULT_CUTOFF_DAYS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if cutoff_days < 1:
+            raise ValueError(f"cutoff_days must be >=1, got {cutoff_days}")
+        self._rest = rest
+        self._cutoff_seconds = cutoff_days * 86400
+        self._clock = clock or time.time
+
+    def cutoff_ms(self) -> int:
+        """Compute the live/historical boundary as Unix ms."""
+        return int((self._clock() - self._cutoff_seconds) * 1000)
+
+    async def get_trades(
+        self,
+        ticker: str,
+        start_ms: int,
+        end_ms: int,
+    ) -> list[Trade]:
+        """Return all trades for `ticker` in [start_ms, end_ms] (inclusive).
+
+        Automatically dispatches to live / historical / both based on where
+        the range falls relative to the cutoff. Duplicates at the boundary
+        are removed via (ticker, ts_ms, price_cents, taker_side) dedup.
+        """
+        if start_ms > end_ms:
+            raise ValueError(f"start_ms ({start_ms}) > end_ms ({end_ms})")
+
+        cutoff = self.cutoff_ms()
+        if end_ms < cutoff:
+            log.debug(
+                "trades_route_historical_only", ticker=ticker,
+                start_ms=start_ms, end_ms=end_ms,
+            )
+            return await self._fetch_historical(ticker, start_ms, end_ms)
+        if start_ms >= cutoff:
+            log.debug(
+                "trades_route_live_only", ticker=ticker,
+                start_ms=start_ms, end_ms=end_ms,
+            )
+            return await self._fetch_live(ticker, start_ms, end_ms)
+
+        # Straddling. Fetch both halves; dedup overlap conservatively.
+        log.info(
+            "trades_route_straddle", ticker=ticker,
+            start_ms=start_ms, cutoff_ms=cutoff, end_ms=end_ms,
+        )
+        old = await self._fetch_historical(ticker, start_ms, cutoff - 1)
+        new = await self._fetch_live(ticker, cutoff, end_ms)
+        return _dedupe_trades(old + new)
+
+    async def _fetch_historical(
+        self, ticker: str, start_ms: int, end_ms: int
+    ) -> list[Trade]:
+        try:
+            data = await self._rest._request(
+                "GET", "/historical/trades",
+                params={
+                    "ticker": ticker,
+                    "min_ts": start_ms // 1000,
+                    "max_ts": end_ms // 1000,
+                    "limit": 1000,
+                },
+            )
+        except KalshiAPIError as exc:
+            log.warning(
+                "historical_fetch_failed",
+                ticker=ticker, status=exc.status_code, body=exc.body[:200],
+            )
+            return []
+        return _parse_trade_list(data, default_ticker=ticker)
+
+    async def _fetch_live(
+        self, ticker: str, start_ms: int, end_ms: int
+    ) -> list[Trade]:
+        try:
+            data = await self._rest._request(
+                "GET", "/markets/trades",
+                params={
+                    "ticker": ticker,
+                    "min_ts": start_ms // 1000,
+                    "max_ts": end_ms // 1000,
+                    "limit": 1000,
+                },
+            )
+        except KalshiAPIError as exc:
+            log.warning(
+                "live_fetch_failed",
+                ticker=ticker, status=exc.status_code, body=exc.body[:200],
+            )
+            return []
+        return _parse_trade_list(data, default_ticker=ticker)
+
+
+def _parse_trade_list(data: dict[str, Any], *, default_ticker: str) -> list[Trade]:
+    raw = data.get("trades") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[Trade] = []
+    for r in raw:
+        if isinstance(r, dict):
+            t = _parse_trade(r, default_ticker)
+            if t is not None:
+                out.append(t)
+    return out
+
+
+def _dedupe_trades(trades: list[Trade]) -> list[Trade]:
+    """Drop exact duplicates by (ticker, ts_ms, price_cents, count, taker_side).
+
+    Used at the cutoff boundary where both endpoints may return the same
+    trades. Order is preserved (first occurrence wins).
+    """
+    seen: set[tuple[str, int, int, int, str]] = set()
+    out: list[Trade] = []
+    for t in trades:
+        key = (t.ticker, t.ts_ms, t.price_cents, t.count, t.taker_side)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(t)
+    return out
