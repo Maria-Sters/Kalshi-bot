@@ -13,6 +13,15 @@ decisions.
 Day 6-7 ships the synthetic-data path. Real DuckDB / Parquet loaders
 arrive in Day 8 when the sweep needs them.
 """
+from phantom.backtest.cohorts import (
+    Cohort,
+    CohortStats,
+    negative_cohorts,
+    split_by,
+    split_by_hour_of_day,
+    split_by_session,
+    split_by_weekday_weekend,
+)
 from phantom.backtest.fills import FillSimulator, SimulatedFill
 from phantom.backtest.harness import (
     BacktestResult,
@@ -45,6 +54,8 @@ from phantom.backtest.synthetic import (
 __all__ = [
     "BacktestResult",
     "BacktestWindow",
+    "Cohort",
+    "CohortStats",
     "CvSplit",
     "FillSimulator",
     "OosCheck",
@@ -60,10 +71,15 @@ __all__ = [
     "check_oos_degradation",
     "evaluate_config",
     "generate_synthetic_windows",
+    "negative_cohorts",
     "rank_by",
     "run_backtest",
     "run_full_pipeline",
     "run_sweep",
+    "split_by",
+    "split_by_hour_of_day",
+    "split_by_session",
+    "split_by_weekday_weekend",
     "time_series_split",
     "windows_by_resolution",
 ]
