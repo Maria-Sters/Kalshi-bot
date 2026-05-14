@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from enum import StrEnum
+from pathlib import Path
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Env(StrEnum):
+    demo = "demo"
+    prod = "prod"
+
+
+_REST_BASE = {
+    Env.demo: "https://demo-api.kalshi.co/trade-api/v2",
+    Env.prod: "https://api.elections.kalshi.com/trade-api/v2",
+}
+
+_WS_BASE = {
+    Env.demo: "wss://demo-api.kalshi.co/trade-api/ws/v2",
+    Env.prod: "wss://api.elections.kalshi.com/trade-api/ws/v2",
+}
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="PHANTOM_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="forbid",
+    )
+
+    env: Env = Env.demo
+
+    kalshi_api_key_id: str = Field(min_length=1)
+    kalshi_private_key_path: Path
+
+    anthropic_api_key: SecretStr | None = None
+
+    log_level: str = "INFO"
+
+    @property
+    def rest_base(self) -> str:
+        return _REST_BASE[self.env]
+
+    @property
+    def ws_base(self) -> str:
+        return _WS_BASE[self.env]
+
+    def private_key_pem(self) -> bytes:
+        path = self.kalshi_private_key_path
+        if not path.is_file():
+            raise FileNotFoundError(f"Kalshi private key not found at {path}")
+        return path.read_bytes()
+
+
+def load() -> Settings:
+    return Settings()  # type: ignore[call-arg]
