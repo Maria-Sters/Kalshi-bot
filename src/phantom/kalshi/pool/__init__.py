@@ -19,6 +19,7 @@ from phantom.kalshi.pool.frame import (
     Rejected,
     RejectionReason,
 )
+from phantom.kalshi.pool.pool import Pool, PoolConnectionFactory, PoolMetrics
 from phantom.kalshi.pool.reaper import Reaper, ReaperDecision
 
 __all__ = [
@@ -26,7 +27,10 @@ __all__ = [
     "ConnectionState",
     "Frame",
     "ManagedConnection",
+    "Pool",
     "PoolConfig",
+    "PoolConnectionFactory",
+    "PoolMetrics",
     "Reaper",
     "ReaperDecision",
     "Rejected",

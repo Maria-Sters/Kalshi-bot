@@ -1,0 +1,235 @@
+"""Tests for Pool._classify — the synchronous filter chain.
+
+These tests exercise the classification logic without spinning up the
+asyncio drain or reaper loops.
+"""
+from __future__ import annotations
+
+import pytest
+
+from phantom.kalshi.pool import (
+    AcceptedTick,
+    ManagedConnection,
+    Pool,
+    PoolConfig,
+    Rejected,
+    RejectionReason,
+)
+from tests.fixtures.fake_ws import FakeWS
+from tests.fixtures.ws_streams import (
+    kalshi_orderbook_delta,
+    kalshi_orderbook_snapshot,
+    kalshi_subscribed_ack,
+)
+
+
+def _make_pool(**config_kwargs) -> Pool:
+    config = PoolConfig(**({"n_connections": 5, **config_kwargs}))
+    return Pool(
+        config=config,
+        markets=["KXBTC-X"],
+        connection_factory=lambda cid: lambda: FakeWS([]),
+    )
+
+
+def _register_conn(pool: Pool, conn_id: str = "c1") -> ManagedConnection:
+    conn = ManagedConnection(
+        conn_id, ["KXBTC-X"], lambda: FakeWS([]), clock=pool.config.clock,
+    )
+    pool.add_connection(conn)
+    return conn
+
+
+# -------------------- unknown / non-tick frames --------------------
+
+def test_classify_unknown_conn_returns_none() -> None:
+    pool = _make_pool()
+    frame = kalshi_orderbook_delta("ghost", 0.0, "KXBTC-X", yes_bid=50, yes_ask=51, seq=1)
+    assert pool._classify(frame) is None
+
+
+def test_classify_non_tick_frame_returns_none() -> None:
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    ack = kalshi_subscribed_ack("c1", 0.0)
+    assert pool._classify(ack) is None
+
+
+# -------------------- L4 first-tick skip --------------------
+
+def test_classify_first_tick_rejected_with_first_tick_reason() -> None:
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    frame = kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X")
+    out = pool._classify(frame)
+    assert isinstance(out, Rejected)
+    assert out.reason == RejectionReason.FIRST_TICK
+
+
+def test_classify_second_tick_accepts() -> None:
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    out = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=50, yes_ask=51, seq=2)
+    )
+    assert isinstance(out, AcceptedTick)
+    assert out.market_ticker == "KXBTC-X"
+    assert out.sequence == 2
+
+
+# -------------------- L3 stale guard --------------------
+
+def test_classify_within_baseline_tolerance_accepts() -> None:
+    pool = _make_pool(stale_max_delta_cents=10)
+    _register_conn(pool, "c1")
+    pool.set_baselines({"KXBTC-X": 50})
+    # Consume the first tick so L4 doesn't reject our test frame.
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    out = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=55, yes_ask=56, seq=2)
+    )
+    assert isinstance(out, AcceptedTick)
+
+
+def test_classify_outside_baseline_tolerance_rejects_stale() -> None:
+    pool = _make_pool(stale_max_delta_cents=5)
+    _register_conn(pool, "c1")
+    pool.set_baselines({"KXBTC-X": 50})
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    out = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=80, yes_ask=81, seq=2)
+    )
+    assert isinstance(out, Rejected)
+    assert out.reason == RejectionReason.STALE
+
+
+def test_classify_no_baseline_skips_stale_guard() -> None:
+    """A market without a baseline must still flow through to dedupe + accept."""
+    pool = _make_pool(stale_max_delta_cents=1)
+    _register_conn(pool, "c1")
+    # No baselines set.
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    out = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=99, yes_ask=99, seq=2)
+    )
+    assert isinstance(out, AcceptedTick)
+
+
+# -------------------- L2 dedupe --------------------
+
+def test_classify_duplicate_seq_from_same_market_rejected() -> None:
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    _register_conn(pool, "c2")
+    # Consume first ticks on both connections (L4).
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    pool._classify(kalshi_orderbook_snapshot("c2", 0.0, "KXBTC-X", seq=1))
+    # c1 sends seq=5 first, gets accepted; c2 sends same seq=5, rejected.
+    out1 = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=50, yes_ask=51, seq=5)
+    )
+    out2 = pool._classify(
+        kalshi_orderbook_delta("c2", 0.2, "KXBTC-X", yes_bid=50, yes_ask=51, seq=5)
+    )
+    assert isinstance(out1, AcceptedTick)
+    assert isinstance(out2, Rejected)
+    assert out2.reason == RejectionReason.DUPLICATE
+
+
+def test_classify_same_seq_different_market_both_accept() -> None:
+    """Kalshi seq is per-market; (A, 5) and (B, 5) are independent."""
+    pool = Pool(
+        config=PoolConfig(),
+        markets=["A", "B"],
+        connection_factory=lambda cid: lambda: FakeWS([]),
+    )
+    _register_conn(pool, "c1")
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "A", seq=1))
+    out_a = pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "A", yes_bid=50, yes_ask=51, seq=5)
+    )
+    out_b = pool._classify(
+        kalshi_orderbook_delta("c1", 0.2, "B", yes_bid=50, yes_ask=51, seq=5)
+    )
+    assert isinstance(out_a, AcceptedTick)
+    assert isinstance(out_b, AcceptedTick)
+
+
+def test_classify_missing_sequence_returns_none_not_accept() -> None:
+    """If a tick has no `seq`, we can't dedupe; drop silently rather than risk a double-accept."""
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    frame_no_seq = kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=50, yes_ask=51, seq=2)
+    # Surgically remove seq from the payload.
+    frame_no_seq.payload["msg"]["seq"] = None
+    out = pool._classify(frame_no_seq)
+    assert out is None
+
+
+# -------------------- counters and state updates --------------------
+
+def test_classify_increments_per_reason_counters() -> None:
+    pool = _make_pool()
+    conn = _register_conn(pool, "c1")
+    # First tick → FIRST_TICK rejection.
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    metrics = pool.metrics
+    assert metrics.rejected_by_reason[RejectionReason.FIRST_TICK] == 1
+    assert conn.state.rejected_count == 1
+    assert metrics.accepted == 0
+
+
+def test_classify_accepted_count_tracks_per_conn_and_global() -> None:
+    pool = _make_pool()
+    conn = _register_conn(pool, "c1")
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=50, yes_ask=51, seq=2)
+    )
+    pool._classify(
+        kalshi_orderbook_delta("c1", 0.2, "KXBTC-X", yes_bid=50, yes_ask=51, seq=3)
+    )
+    assert pool.metrics.accepted == 2
+    assert conn.state.accepted_count == 2
+
+
+def test_classify_dedupe_size_reflects_acceptances() -> None:
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+    pool._classify(
+        kalshi_orderbook_delta("c1", 0.1, "KXBTC-X", yes_bid=50, yes_ask=51, seq=2)
+    )
+    pool._classify(
+        kalshi_orderbook_delta("c1", 0.2, "KXBTC-X", yes_bid=50, yes_ask=51, seq=3)
+    )
+    assert pool.metrics.dedupe_size == 2  # two accepted, one first-tick-skipped
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("first", RejectionReason.FIRST_TICK),
+        ("stale", RejectionReason.STALE),
+    ],
+)
+def test_classify_rejected_record_carries_through(
+    kind: str, reason: RejectionReason
+) -> None:
+    pool = _make_pool(stale_max_delta_cents=5)
+    _register_conn(pool, "c1")
+    if kind == "stale":
+        pool.set_baselines({"KXBTC-X": 50})
+        # Burn the first-tick slot, then send a stale one.
+        pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+        frame = kalshi_orderbook_delta(
+            "c1", 0.1, "KXBTC-X", yes_bid=99, yes_ask=99, seq=2,
+        )
+    else:
+        frame = kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1)
+    out = pool._classify(frame)
+    assert isinstance(out, Rejected)
+    assert out.reason == reason
+    assert out.conn_id == "c1"
