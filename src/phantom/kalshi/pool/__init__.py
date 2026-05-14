@@ -12,6 +12,7 @@ See docs/SPRINTS/sprint-1.md for the full architecture.
 """
 from phantom.kalshi.pool.config import PoolConfig
 from phantom.kalshi.pool.conn import ConnectionState, ManagedConnection
+from phantom.kalshi.pool.dashboard import render_dashboard, run_dashboard
 from phantom.kalshi.pool.dedupe import SeqDedupe
 from phantom.kalshi.pool.frame import (
     AcceptedTick,
@@ -40,4 +41,6 @@ __all__ = [
     "Rejected",
     "RejectionReason",
     "SeqDedupe",
+    "render_dashboard",
+    "run_dashboard",
 ]
