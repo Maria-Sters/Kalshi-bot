@@ -1,30 +1,44 @@
-"""Day 8 — Type 1 parameter sweep on synthetic data.
+"""Type 1 parameter sweep — synthetic (Sprint 2 Day 8) or hybrid (Sprint 3 Day 8).
 
-Generates N synthetic BacktestWindows (deterministic given --seed),
-runs a parameter grid through chronological time-series CV (60/20/20),
-ranks by validation mean PnL per trade (with a min-trade floor), and
-re-tests the winner on held-out data. Exits 0 iff the winner passes
-the OOS-degradation guard (default 20%).
+Generates BacktestWindows, runs a parameter grid through chronological
+time-series CV (60/20/20), ranks by validation mean PnL per trade (with
+a min-trade floor), and re-tests the winner on held-out data. Optionally
+gates on a worst-cohort PnL floor (Sprint 3 Day 4). Exits 0 iff the
+winner passes the OOS-degradation guard AND the cohort gate (if set).
 
-This is the playbook's "99 of 100 ideas die here" gate. Synthetic data
-isn't real BTC history — Sprint 3+ will add a DuckDB loader to feed
-this same pipeline real recorded ticks — but it's enough to lock down
-the sweep mechanics and to demonstrate the OOS guard fires when a
-config is over-fit to validation noise.
+Two data sources:
+  - Synthetic (default): geometric-random-walk BTC + synth Kalshi book.
+    Fast, deterministic by --seed, reproduces Sprint 2 results.
+  - Hybrid (--hybrid): real Binance 1m klines from `data/binance.duckdb`
+    + synth Kalshi book. Real BTC microstructure; real UTC timestamps
+    so cohort labels are meaningful.
+
+This is the playbook's "99 of 100 ideas die here" gate.
 
 Usage:
-    uv run python scripts/sweep_type1.py
-    uv run python scripts/sweep_type1.py --n 500 --seed 42
-    uv run python scripts/sweep_type1.py --grid wide --verbose
+    # Sprint 2 synthetic sweep (default)
+    uv run python scripts/sweep_type1.py --n 500 --seed 42 --grid wide
+
+    # Sprint 3 hybrid sweep — real BTC over a 6-month range
+    uv run python scripts/sweep_type1.py --hybrid \
+        --start 2025-11-15 --end 2026-05-14 --grid wide \
+        --worst-cohort-floor -5
 """
 from __future__ import annotations
 
 import argparse
 import itertools
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import duckdb
 
 from phantom.backtest import (
+    HybridConfig,
     SweepConfig,
     SyntheticConfig,
+    generate_hybrid_windows,
     generate_synthetic_windows,
     rank_by,
     run_full_pipeline,
@@ -96,12 +110,61 @@ def _print_top(results: tuple, n: int = 5) -> None:
         )
 
 
+def _hybrid_windows(args: argparse.Namespace) -> tuple:
+    """Build hybrid windows from the Binance cache. Returns the windows tuple."""
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        print(f"ERROR: Binance cache not found at {db_path}. "
+              f"Run scripts/backfill_binance.py first.", file=sys.stderr)
+        raise SystemExit(2)
+    start_ms = int(datetime.fromisoformat(args.start)
+                   .replace(tzinfo=UTC).timestamp() * 1000)
+    end_ms = int(datetime.fromisoformat(args.end)
+                 .replace(tzinfo=UTC).timestamp() * 1000)
+    if start_ms >= end_ms:
+        print(f"ERROR: --start ({args.start}) must precede --end ({args.end})",
+              file=sys.stderr)
+        raise SystemExit(2)
+    # Read-only so we don't conflict with any concurrent backfill writer.
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        ds = generate_hybrid_windows(
+            conn, start_ms, end_ms,
+            config=HybridConfig(
+                seed=args.seed,
+                ticks_per_window=args.ticks_per_window,
+            ),
+        )
+    finally:
+        conn.close()
+    return ds.windows
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--n", type=int, default=300, help="synthetic windows (default 300)")
-    p.add_argument("--seed", type=int, default=0, help="RNG seed (default 0)")
-    p.add_argument("--vol", type=float, default=0.02, help="per-window BTC vol (default 0.02)")
-    p.add_argument("--drift", type=float, default=0.0, help="per-window BTC drift (default 0.0)")
+    # Data source selection
+    p.add_argument("--hybrid", action="store_true",
+                   help="Use real BTC from Binance cache + synth Kalshi book "
+                        "instead of synthetic GRW BTC")
+    # Synthetic-mode args
+    p.add_argument("--n", type=int, default=300,
+                   help="synthetic windows (default 300; ignored in --hybrid)")
+    p.add_argument("--seed", type=int, default=0,
+                   help="RNG seed (default 0; threshold-randomness seed in both modes)")
+    p.add_argument("--vol", type=float, default=0.02,
+                   help="per-window BTC vol (synthetic only; default 0.02)")
+    p.add_argument("--drift", type=float, default=0.0,
+                   help="per-window BTC drift (synthetic only; default 0.0)")
+    # Hybrid-mode args
+    p.add_argument("--start", default=None,
+                   help="ISO start date for --hybrid (UTC)")
+    p.add_argument("--end", default=None,
+                   help="ISO end date for --hybrid (UTC)")
+    p.add_argument("--db", default="data/binance.duckdb",
+                   help="Binance cache path for --hybrid (default data/binance.duckdb)")
+    p.add_argument("--ticks-per-window", type=int, default=10,
+                   help="Ticks per hybrid window (default 10)")
+    # Sweep args
     p.add_argument("--grid", default="default", help="tiny|default|wide")
     p.add_argument("--min-trades", type=int, default=10,
                    help="filter configs with <N trades on val")
@@ -118,20 +181,37 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
 
-    print(f"Generating {args.n} synthetic windows (seed={args.seed}, vol={args.vol})...")
-    dataset = generate_synthetic_windows(
-        args.n,
-        SyntheticConfig(
-            seed=args.seed,
-            vol_per_window_pct=args.vol,
-            drift_per_window_pct=args.drift,
-        ),
-    )
+    if args.hybrid:
+        if args.start is None or args.end is None:
+            print("ERROR: --hybrid requires --start and --end", file=sys.stderr)
+            return 2
+        print(f"Loading hybrid windows from {args.db} "
+              f"({args.start} -> {args.end}, seed={args.seed})...")
+        windows = _hybrid_windows(args)
+        n_windows = len(windows)
+        print(f"  Hybrid windows generated: {n_windows}")
+        if n_windows == 0:
+            print("ERROR: no windows produced. Check the cache covers this range.",
+                  file=sys.stderr)
+            return 1
+    else:
+        print(f"Generating {args.n} synthetic windows "
+              f"(seed={args.seed}, vol={args.vol})...")
+        dataset = generate_synthetic_windows(
+            args.n,
+            SyntheticConfig(
+                seed=args.seed,
+                vol_per_window_pct=args.vol,
+                drift_per_window_pct=args.drift,
+            ),
+        )
+        windows = dataset.windows
+        n_windows = len(windows)
 
     grid = _build_grid(args.grid)
-    print(f"Sweeping {len(grid)} configs over {args.n} windows...")
+    print(f"Sweeping {len(grid)} configs over {n_windows} windows...")
     report = run_full_pipeline(
-        grid, dataset.windows,
+        grid, windows,
         min_trades=args.min_trades,
         max_degradation_pct=args.max_degradation,
         worst_cohort_floor=args.worst_cohort_floor,
