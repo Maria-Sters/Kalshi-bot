@@ -26,6 +26,13 @@ from phantom.backtest.loaders.hybrid import (
     HybridWindowMeta,
     generate_hybrid_windows,
 )
+from phantom.backtest.loaders.kalshi_db import (
+    RealKalshiConfig,
+    RealKalshiDataset,
+    RealKalshiWindowMeta,
+    datehour_to_close_ms,
+    generate_real_kalshi_windows,
+)
 
 __all__ = [
     "BinanceHistoricalClient",
@@ -33,8 +40,13 @@ __all__ = [
     "HybridDataset",
     "HybridWindowMeta",
     "KlineRecord",
+    "RealKalshiConfig",
+    "RealKalshiDataset",
+    "RealKalshiWindowMeta",
+    "datehour_to_close_ms",
     "fetch_range_to_cache",
     "generate_hybrid_windows",
+    "generate_real_kalshi_windows",
     "get_last_fetched_ms",
     "insert_klines",
     "iter_klines",

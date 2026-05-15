@@ -1,0 +1,469 @@
+"""Sprint 4 Day 3 — real-Kalshi window generator tests.
+
+Strategy: in-memory DuckDB for both Kalshi trades and Binance klines.
+Verifies the generator handles real Kalshi trade rows and produces
+`BacktestWindow` instances the existing harness can replay.
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Literal
+
+import duckdb
+import pytest
+
+from phantom.backtest import (
+    RealKalshiConfig,
+    RealKalshiDataset,
+    SweepConfig,
+    generate_real_kalshi_windows,
+    run_backtest,
+)
+from phantom.backtest.loaders import (
+    KlineRecord,
+    insert_klines,
+    open_binance_db,
+)
+from phantom.backtest.loaders.kalshi_db import (
+    _bid_ask_from_price,
+    datehour_to_close_ms,
+)
+
+# -------------------- datehour decoder --------------------
+
+def test_datehour_decodes_known_value() -> None:
+    # 26MAY1417 → 2026-05-14T17:00:00Z
+    ms = datehour_to_close_ms("26MAY1417")
+    assert ms == int(
+        datetime(2026, 5, 14, 17, tzinfo=UTC).timestamp() * 1000
+    )
+
+
+def test_datehour_decodes_all_months() -> None:
+    for mon, num in [
+        ("JAN", 1), ("FEB", 2), ("MAR", 3), ("APR", 4),
+        ("MAY", 5), ("JUN", 6), ("JUL", 7), ("AUG", 8),
+        ("SEP", 9), ("OCT", 10), ("NOV", 11), ("DEC", 12),
+    ]:
+        datehour = f"26{mon}0100"
+        ms = datehour_to_close_ms(datehour)
+        assert ms is not None
+        dt = datetime.fromtimestamp(ms / 1000, tz=UTC)
+        assert dt.month == num
+        assert dt.day == 1
+        assert dt.hour == 0
+
+
+def test_datehour_rejects_garbage() -> None:
+    assert datehour_to_close_ms("") is None
+    assert datehour_to_close_ms("26FOO1417") is None  # bad month
+    assert datehour_to_close_ms("not-a-datehour") is None
+    assert datehour_to_close_ms("99FEB3025") is None  # Feb 30 doesn't exist
+    assert datehour_to_close_ms(None) is None  # type: ignore[arg-type]
+
+
+# -------------------- bid/ask reconstruction --------------------
+
+def test_bid_ask_default_spread_two_cents() -> None:
+    bid, ask = _bid_ask_from_price(50, 2)
+    assert bid == 49 and ask == 51
+
+
+def test_bid_ask_spread_one_cent() -> None:
+    bid, ask = _bid_ask_from_price(50, 1)
+    assert bid == 50 and ask == 51
+
+
+def test_bid_ask_spread_three_cents_biases_to_ask() -> None:
+    """Odd spread: spread//2 goes to bid side, spread-spread//2 to ask."""
+    bid, ask = _bid_ask_from_price(50, 3)
+    assert bid == 49  # 50 - 1
+    assert ask == 52  # 50 + 2
+
+
+def test_bid_ask_clamps_low_price() -> None:
+    bid, ask = _bid_ask_from_price(1, 4)
+    # bid floor is 1; ask must be > bid.
+    assert bid >= 1
+    assert ask > bid
+
+
+def test_bid_ask_clamps_high_price() -> None:
+    bid, ask = _bid_ask_from_price(99, 4)
+    # ask ceiling is 99; bid must be < ask.
+    assert ask <= 99
+    assert bid < ask
+
+
+# -------------------- in-memory DB helpers --------------------
+
+def _open_kalshi_trades_db() -> duckdb.DuckDBPyConnection:
+    """Match the schema from scripts/backfill_kxbtc.py."""
+    conn = duckdb.connect(":memory:")
+    conn.execute("""
+        CREATE TABLE trades (
+            ticker TEXT,
+            ts_ms BIGINT,
+            price_cents INTEGER,
+            count INTEGER,
+            taker_side TEXT,
+            PRIMARY KEY (ticker, ts_ms, price_cents, taker_side, count)
+        )
+    """)
+    return conn
+
+
+def _insert_trade(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    ticker: str, ts_ms: int, price_cents: int,
+    count: int = 1, taker_side: Literal["yes", "no"] = "yes",
+) -> None:
+    conn.execute(
+        "INSERT INTO trades VALUES (?, ?, ?, ?, ?)",
+        [ticker, ts_ms, price_cents, count, taker_side],
+    )
+
+
+def _at(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
+    return int(
+        datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp() * 1000
+    )
+
+
+def _seed_binance(
+    conn: duckdb.DuckDBPyConnection,
+    start_ms: int,
+    bar_count: int,
+    *,
+    prices: list[float] | None = None,
+    interval: str = "1m",
+) -> None:
+    """Seed Binance cache with `bar_count` 1m bars starting at start_ms."""
+    if prices is None:
+        prices = [90_000.0] * bar_count
+    assert len(prices) == bar_count
+    records = [
+        KlineRecord(
+            symbol="BTCUSDT", interval=interval,
+            open_ms=start_ms + i * 60_000,
+            open_price=p, high_price=p, low_price=p, close_price=p,
+            volume=1.0,
+        )
+        for i, p in enumerate(prices)
+    ]
+    insert_klines(conn, records)
+
+
+# -------------------- generate_real_kalshi_windows --------------------
+
+def test_empty_kalshi_db_produces_empty_dataset() -> None:
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    ds = generate_real_kalshi_windows(
+        kalshi, binance, _at(2026, 5, 1), _at(2026, 5, 14),
+    )
+    assert isinstance(ds, RealKalshiDataset)
+    assert ds.windows == ()
+    assert ds.metas == ()
+
+
+def test_inverted_range_raises_value_error() -> None:
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    with pytest.raises(ValueError, match=">"):
+        generate_real_kalshi_windows(
+            kalshi, binance, _at(2026, 5, 14), _at(2026, 5, 1),
+        )
+
+
+def test_bad_config_values_raise() -> None:
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    with pytest.raises(ValueError, match="window_seconds"):
+        generate_real_kalshi_windows(
+            kalshi, binance, _at(2026, 5, 1), _at(2026, 5, 14),
+            config=RealKalshiConfig(window_seconds=0),
+        )
+    with pytest.raises(ValueError, match="spread_cents"):
+        generate_real_kalshi_windows(
+            kalshi, binance, _at(2026, 5, 1), _at(2026, 5, 14),
+            config=RealKalshiConfig(spread_cents=0),
+        )
+    with pytest.raises(ValueError, match="min_trades_per_window"):
+        generate_real_kalshi_windows(
+            kalshi, binance, _at(2026, 5, 1), _at(2026, 5, 14),
+            config=RealKalshiConfig(min_trades_per_window=0),
+        )
+
+
+def test_market_with_sufficient_trades_produces_window() -> None:
+    """Happy path: one settled KXBTC market, 5 trades, 90-min Binance coverage."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    # Market: KXBTC-26MAY1417-T90000.00 closes at 2026-05-14 17:00 UTC.
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    # 5 trades inside the window at increasing prices.
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000,  # every 10 minutes
+            price_cents=price,
+        )
+
+    # Seed Binance for the 90-min envelope (open-5 to close+5).
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000,
+        bar_count=90,
+        prices=[90_000.0 + i * 50 for i in range(90)],  # rising 90k → 94.45k
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    assert w.market_ticker == ticker
+    assert w.window_open_at == open_ms / 1000.0
+    assert w.window_close_at == close_ms / 1000.0
+    assert len(w.ticks) == 5
+    # Resolution: final BTC > threshold (94k > 90k) → "yes".
+    assert w.resolution == "yes"
+
+
+def test_market_skipped_when_insufficient_trades() -> None:
+    """Below min_trades_per_window → skipped silently."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    # Only 2 trades — below default min_trades_per_window=3.
+    _insert_trade(kalshi, ticker=ticker, ts_ms=open_ms + 1, price_cents=50)
+    _insert_trade(kalshi, ticker=ticker, ts_ms=open_ms + 2, price_cents=51)
+
+    _seed_binance(binance, open_ms - 5 * 60_000, 90)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows == ()
+
+
+def test_market_skipped_when_no_binance_coverage() -> None:
+    """No Binance bars at open/close → skip the window."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")  # empty
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows == ()
+
+
+def test_resolution_no_when_btc_falls_below_threshold() -> None:
+    """Falling BTC path → market resolves NO."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+
+    # BTC falls: 91k → 89k over the window.
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000,
+        bar_count=90,
+        prices=[91_000.0 - i * 25 for i in range(90)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    assert ds.windows[0].resolution == "no"
+    assert ds.metas[0].final_btc < ds.metas[0].threshold_usd
+
+
+def test_unparseable_tickers_skipped() -> None:
+    """B-prefix range markets and non-KXBTC tickers don't crash the loader."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    # Three tickers: one valid, two not.
+    valid = "KXBTC-26MAY1417-T90000.00"
+    b_prefix = "KXBTC-26MAY1417-B90000"
+    non_btc = "KXSPX-26MAY1417-T5000.00"
+    for t in (valid, b_prefix, non_btc):
+        for i in range(5):
+            _insert_trade(
+                kalshi, ticker=t,
+                ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+            )
+
+    _seed_binance(binance, open_ms - 5 * 60_000, 90)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    # Only the T-prefix KXBTC ticker should produce a window.
+    assert [w.market_ticker for w in ds.windows] == [valid]
+
+
+def test_close_ms_filter_excludes_markets_with_overlapping_trades() -> None:
+    """A market whose close_ms is OUTSIDE the date range is skipped even if
+    some of its trades happen to fall in the range.
+
+    This is the defensive close_ms check: SQL filters on trade ts_ms, but
+    a market with close_time outside the operator's range shouldn't be
+    backtested. Setup: an out-of-range market has its trades happen to
+    fall within the operator's [start_ms, end_ms] (e.g., a market closing
+    May 15 17:00 with stragglers traded around May 14 17:30).
+    """
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    in_range_close = _at(2026, 5, 14, 17)
+    out_of_range_close = _at(2026, 5, 15, 17)  # 24 hours after end_ms
+
+    in_range = "KXBTC-26MAY1417-T90000.00"
+    out_of_range = "KXBTC-26MAY1517-T90000.00"
+
+    # Both markets: trades happening at the SAME timestamps, around May 14 17:00.
+    # The SQL filter (BETWEEN start_ms AND end_ms) lets both through.
+    # The close_ms check is what excludes the out-of-range one.
+    for ticker in (in_range, out_of_range):
+        for i in range(5):
+            _insert_trade(
+                kalshi, ticker=ticker,
+                ts_ms=in_range_close - 3_000_000 + i * 600_000,
+                price_cents=50,
+            )
+
+    # Only seed Binance around the in-range window — the out-of-range
+    # market gets filtered before any Binance lookup happens.
+    _seed_binance(
+        binance,
+        in_range_close - 3_600_000 - 5 * 60_000,
+        bar_count=90,
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert [w.market_ticker for w in ds.windows] == [in_range]
+    # Sanity: out_of_range_close - end_ms = 23 hours; clearly outside.
+    assert (out_of_range_close - _at(2026, 5, 14, 18)) > 3_600_000
+
+
+# -------------------- harness integration --------------------
+
+def test_real_kalshi_windows_run_through_existing_harness() -> None:
+    """Sanity: BacktestWindow shape matches; run_backtest accepts these."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000,
+        bar_count=90,
+        prices=[91_000.0 + i * 20 for i in range(90)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    cfg = SweepConfig(min_external_margin_pct=0.001, confidence_slope=25.0)
+    result = run_backtest(ds.windows, strategy_factory=cfg.make_strategy)
+    assert result.windows_replayed == 1
+
+
+# -------------------- tick invariants --------------------
+
+def test_ticks_preserve_real_kalshi_timestamps() -> None:
+    """Tick timestamps come straight from trade.ts_ms — not synthesized."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    trade_times = [open_ms + 100_000, open_ms + 200_000, open_ms + 300_000,
+                   open_ms + 400_000, open_ms + 500_000]
+    for ts in trade_times:
+        _insert_trade(kalshi, ticker=ticker, ts_ms=ts, price_cents=50)
+    _seed_binance(binance, open_ms - 5 * 60_000, 90)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    w = ds.windows[0]
+    actual_ts = [int(t.ts * 1000) for t in w.ticks]
+    assert actual_ts == trade_times
+
+
+def test_ticks_have_valid_bid_ask() -> None:
+    """Every tick: 1 ≤ bid < ask ≤ 99."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    # Mix of prices including boundary cases.
+    for i, price in enumerate([1, 50, 99, 60, 40]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=price,
+        )
+    _seed_binance(binance, open_ms - 5 * 60_000, 90)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+        config=RealKalshiConfig(spread_cents=4),
+    )
+    for tick in ds.windows[0].ticks:
+        assert 1 <= tick.yes_bid_cents <= 99
+        assert 1 <= tick.yes_ask_cents <= 99
+        assert tick.yes_bid_cents < tick.yes_ask_cents
