@@ -75,7 +75,7 @@ async def main() -> int:
                 )
             print(f"  next_cursor: {cursor!r}", flush=True)
             print(
-                "  → if 5 returned with close_time in 2026, server "
+                "  -> if 5 returned with close_time in 2026, server "
                 "is IGNORING the timestamp filter",
                 flush=True,
             )
