@@ -1,8 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+
+def _now_ms() -> int:
+    """Current wall-clock time as epoch milliseconds.
+
+    Module-level so the default_factory below is picklable and so tests
+    can monkey-patch this single hook if they need deterministic
+    timestamps. The capture happens at object construction, not at
+    annotation evaluation.
+    """
+    return int(time.time() * 1000)
 
 
 class RejectionReason(StrEnum):
@@ -24,10 +36,19 @@ class Frame:
     Note: `frozen=True` prevents reassignment of the `payload` field, but
     the dict's contents are still mutable. Callers must not mutate
     `payload` after frame construction.
+
+    `received_at` is monotonic seconds (for in-process latency math);
+    `received_at_ms` is epoch milliseconds wall-clock (for cross-process
+    correlation, recording, and matching against external timestamps).
+    Both are captured at frame construction by default; the monotonic
+    one explicitly via the conn's injected clock, the wall-clock one
+    via `_now_ms()` if the caller didn't specify it. Sprint 1 backlog
+    item: closes the "received_at_ms on AcceptedTick" deferred ask.
     """
     conn_id: str
     received_at: float  # monotonic seconds
     payload: dict[str, Any]
+    received_at_ms: int = field(default_factory=_now_ms)
 
     @property
     def frame_type(self) -> str:
@@ -75,12 +96,20 @@ class Frame:
 
 @dataclass(frozen=True, slots=True)
 class AcceptedTick:
-    """A tick frame that passed all enabled filters."""
+    """A tick frame that passed all enabled filters.
+
+    `received_at_ms` is epoch milliseconds wall-clock, propagated from
+    the originating Frame so the timestamp doesn't drift between frame
+    construction and accept-classification. Downstream consumers
+    (ParquetRecorder, PoolStrategyAdapter) use this for wall-clock
+    correlation.
+    """
     conn_id: str
     received_at: float
     market_ticker: str
     sequence: int
     payload: dict[str, Any]
+    received_at_ms: int = field(default_factory=_now_ms)
 
 
 @dataclass(frozen=True, slots=True)

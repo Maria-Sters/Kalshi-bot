@@ -226,6 +226,7 @@ class Pool:
             market_ticker=market,
             sequence=seq,
             payload=out.payload,
+            received_at_ms=out.received_at_ms,  # propagate wall-clock from Frame
         )
         self._accepted_count += 1
         conn.state.accepted_count += 1

@@ -233,3 +233,60 @@ def test_classify_rejected_record_carries_through(
     assert isinstance(out, Rejected)
     assert out.reason == reason
     assert out.conn_id == "c1"
+
+
+# -------------------- Sprint 1 backlog: received_at_ms on AcceptedTick --------------------
+
+def test_classify_propagates_received_at_ms_from_frame() -> None:
+    """The pool must carry Frame.received_at_ms through to AcceptedTick verbatim.
+
+    Without explicit propagation, AcceptedTick would re-fire the
+    default_factory and yield a slightly later timestamp than the
+    Frame's — that drift would corrupt downstream wall-clock
+    correlation in the recorder and adapter.
+    """
+    from phantom.kalshi.pool.frame import Frame
+
+    pool = _make_pool()
+    _register_conn(pool, "c1")
+
+    # Burn the L4 first-tick slot so the next frame can be accepted.
+    pool._classify(kalshi_orderbook_snapshot("c1", 0.0, "KXBTC-X", seq=1))
+
+    pinned_ms = 1_715_702_400_500  # arbitrary fixed epoch ms
+    frame = Frame(
+        conn_id="c1",
+        received_at=0.1,
+        payload={
+            "type": "orderbook_delta",
+            "msg": {"market_ticker": "KXBTC-X", "seq": 2, "yes_bid": 50, "yes_ask": 51},
+        },
+        received_at_ms=pinned_ms,
+    )
+    out = pool._classify(frame)
+    assert isinstance(out, AcceptedTick)
+    assert out.received_at_ms == pinned_ms
+
+
+def test_frame_and_accepted_tick_default_received_at_ms_to_current_wallclock() -> None:
+    """When the field isn't set, default_factory captures epoch ms at construction.
+
+    Bounded check: the captured value must fall between time.time()-before
+    and time.time()-after the dataclass constructor runs. This validates
+    the field's default actually works without forcing a specific value.
+    """
+    import time
+
+    from phantom.kalshi.pool.frame import Frame
+
+    before_ms = int(time.time() * 1000)
+    frame = Frame(conn_id="c", received_at=0.0, payload={})
+    after_ms = int(time.time() * 1000)
+    assert before_ms <= frame.received_at_ms <= after_ms
+
+    before_ms = int(time.time() * 1000)
+    tick = AcceptedTick(
+        conn_id="c", received_at=0.0, market_ticker="X", sequence=1, payload={},
+    )
+    after_ms = int(time.time() * 1000)
+    assert before_ms <= tick.received_at_ms <= after_ms
