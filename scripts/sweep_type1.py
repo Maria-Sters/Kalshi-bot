@@ -107,6 +107,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="filter configs with <N trades on val")
     p.add_argument("--max-degradation", type=float, default=0.20,
                    help="OOS-degradation pass threshold (default 0.20)")
+    p.add_argument("--worst-cohort-floor", type=float, default=None,
+                   help="Reject configs whose worst UTC-hour cohort mean PnL "
+                        "is below this floor (in cents). Off by default; "
+                        "set to a negative number like -5 to enforce a "
+                        "regime-stability gate alongside OOS.")
+    p.add_argument("--min-cohort-trades", type=int, default=3,
+                   help="Floor for what counts as an eligible cohort "
+                        "when --worst-cohort-floor is set (default 3)")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -126,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
         grid, dataset.windows,
         min_trades=args.min_trades,
         max_degradation_pct=args.max_degradation,
+        worst_cohort_floor=args.worst_cohort_floor,
+        min_cohort_trades=args.min_cohort_trades,
     )
 
     print(f"\nSplit: train={len(report.split.train)}  "
@@ -155,6 +165,21 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  limit       = {report.oos.max_degradation_pct:.1%}")
     print(f"  {'PASS' if report.oos.passed else 'FAIL'}: {report.oos.reason}")
 
+    cohort_passed = True
+    if report.cohort_report is not None:
+        cr = report.cohort_report
+        print("\nWorst-cohort gate (UTC hour-of-day):")
+        print(f"  floor        = {cr.floor:+.2f}c")
+        print(f"  min trades   = {cr.min_cohort_trades}")
+        if cr.worst_cohort is not None:
+            wc = cr.worst_cohort
+            print(f"  worst cohort = {wc.name} "
+                  f"({wc.stats.n_trades} trades, "
+                  f"win {wc.stats.win_rate * 100:.1f}%, "
+                  f"mean {wc.stats.mean_pnl_per_trade:+.2f}c)")
+        print(f"  {'PASS' if cr.passed else 'FAIL'}: {cr.reason}")
+        cohort_passed = cr.passed
+
     if args.verbose:
         print("\nAll val results sorted:")
         _print_top(
@@ -162,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             n=len(report.val_results),
         )
 
-    return 0 if report.oos.passed else 1
+    return 0 if (report.oos.passed and cohort_passed) else 1
 
 
 if __name__ == "__main__":

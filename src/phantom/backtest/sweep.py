@@ -24,6 +24,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from phantom.backtest.cohorts import Cohort, split_by_hour_of_day
 from phantom.backtest.harness import BacktestResult, BacktestWindow, run_backtest
 from phantom.execution.fee_model import DEFAULT_FEE_MODEL, KalshiFeeModel
 from phantom.strategy.type1_btc_open import Type1BtcWindowOpen
@@ -88,6 +89,30 @@ class OosCheck:
     test_metric: float
     degradation_pct: float
     max_degradation_pct: float
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class CohortReport:
+    """Worst-cohort gate result (Sprint 3 Day 4).
+
+    Day 9 of Sprint 2 exposed configs that pass the OOS-degradation
+    guard while losing money in 12 of 24 hour-of-day cohorts. This
+    report runs the val winner against the full window set, buckets
+    trades by UTC hour-of-day, finds the worst-performing cohort with
+    at least `min_cohort_trades` trades, and reports whether its mean
+    PnL clears the configured `floor`.
+
+    A single-trade outlier shouldn't fail the gate (one unlucky trade
+    isn't a regime); `min_cohort_trades` defaults to 1 in the dataclass
+    but `run_full_pipeline` defaults it to a higher value.
+    """
+    cohorts: tuple[Cohort, ...]
+    worst_cohort: Cohort | None
+    worst_mean_pnl: float
+    floor: float
+    min_cohort_trades: int
+    passed: bool
     reason: str
 
 
@@ -271,6 +296,59 @@ class SweepReport:
     best_config: SweepConfig | None
     test_result: SweepResult | None
     oos: OosCheck | None
+    cohort_report: CohortReport | None = None  # populated only when worst_cohort_floor is set
+
+
+def _evaluate_cohort_gate(
+    config: SweepConfig,
+    windows: Sequence[BacktestWindow],
+    *,
+    floor: float,
+    min_cohort_trades: int,
+    fee_model: KalshiFeeModel | None,
+) -> CohortReport:
+    """Run `config` against `windows`, bucket trades by UTC hour-of-day,
+    return the gate verdict against `floor`."""
+    full_result = run_backtest(
+        windows,
+        strategy_factory=config.make_strategy,
+        fee_model=fee_model or DEFAULT_FEE_MODEL,
+    )
+    cohorts = split_by_hour_of_day(full_result.trades)
+    eligible = [
+        c for c in cohorts
+        if c.stats.n_trades >= min_cohort_trades
+    ]
+    if not eligible:
+        return CohortReport(
+            cohorts=cohorts,
+            worst_cohort=None,
+            worst_mean_pnl=float("inf"),
+            floor=floor,
+            min_cohort_trades=min_cohort_trades,
+            passed=False,
+            reason=(
+                f"no cohort with >={min_cohort_trades} trades; "
+                f"cannot evaluate floor"
+            ),
+        )
+    worst = min(eligible, key=lambda c: c.stats.mean_pnl_per_trade)
+    worst_mean = worst.stats.mean_pnl_per_trade
+    passed = worst_mean >= floor
+    reason = (
+        f"worst cohort '{worst.name}' ({worst.stats.n_trades} trades) "
+        f"mean {worst_mean:+.2f}c "
+        f"{'>=' if passed else '<'} floor {floor:+.2f}c"
+    )
+    return CohortReport(
+        cohorts=cohorts,
+        worst_cohort=worst,
+        worst_mean_pnl=worst_mean,
+        floor=floor,
+        min_cohort_trades=min_cohort_trades,
+        passed=passed,
+        reason=reason,
+    )
 
 
 def run_full_pipeline(
@@ -284,12 +362,26 @@ def run_full_pipeline(
     max_degradation_pct: float = 0.20,
     rank_metric: Literal["mean_pnl_per_trade", "total_pnl_cents", "sharpe"] = "mean_pnl_per_trade",
     fee_model: KalshiFeeModel | None = None,
+    worst_cohort_floor: float | None = None,
+    min_cohort_trades: int = 3,
 ) -> SweepReport:
-    """Full sweep pipeline: split → sweep → rank → OOS check.
+    """Full sweep pipeline: split → sweep → rank → OOS check (→ cohort gate).
 
     Returns a SweepReport with everything you need to decide whether to
     ship the chosen config. If `oos.passed is False`, the strategy fails
-    the playbook's deployment criterion and Sprint 2 should re-scope.
+    the playbook's deployment criterion.
+
+    When `worst_cohort_floor` is provided, additionally runs the val
+    winner against the **full** window set, buckets trades by UTC
+    hour-of-day, and rejects if the worst cohort's mean PnL per trade
+    falls below the floor. Sprint 2 Day 9 surfaced this need: the OOS
+    guard can pass while regime fragility remains. The cohort gate
+    catches that. When `None` (default), behavior is unchanged from
+    Sprint 2 — `cohort_report` is `None` in the returned report.
+
+    `min_cohort_trades` filters cohorts too small to be meaningful (a
+    single unlucky trade isn't a regime). Defaults to 3; raise it for
+    larger window sets.
     """
     split = time_series_split(
         windows,
@@ -310,6 +402,7 @@ def run_full_pipeline(
             best_config=None,
             test_result=None,
             oos=None,
+            cohort_report=None,
         )
     best = ranked_val[0]
     test_result = evaluate_config(best.config, split.test, fee_model=fee_model)
@@ -318,6 +411,14 @@ def run_full_pipeline(
         max_degradation_pct=max_degradation_pct,
         metric=rank_metric,
     )
+    cohort_report: CohortReport | None = None
+    if worst_cohort_floor is not None:
+        cohort_report = _evaluate_cohort_gate(
+            best.config, windows,
+            floor=worst_cohort_floor,
+            min_cohort_trades=min_cohort_trades,
+            fee_model=fee_model,
+        )
     return SweepReport(
         split=split,
         train_results=train_results,
@@ -325,4 +426,5 @@ def run_full_pipeline(
         best_config=best.config,
         test_result=test_result,
         oos=oos,
+        cohort_report=cohort_report,
     )

@@ -6,6 +6,7 @@ import pytest
 
 from phantom.backtest import (
     BacktestWindow,
+    CohortReport,
     OosCheck,
     SweepConfig,
     SweepResult,
@@ -262,3 +263,170 @@ def test_full_pipeline_oos_check_runs_on_winner() -> None:
     )
     assert report.oos is not None
     assert report.oos.metric_name == "mean_pnl_per_trade"
+
+
+# -------------------- Day 4: worst_cohort_floor gate --------------------
+
+def test_pipeline_cohort_report_default_off_for_backward_compat() -> None:
+    """When `worst_cohort_floor` is None (default), `cohort_report` is None.
+
+    Sprint 2 callers that don't know about the gate must see unchanged
+    behavior. This is the load-bearing backward-compat test.
+    """
+    grid = [SweepConfig(min_external_margin_pct=0.001, confidence_slope=25.0)]
+    ds = generate_synthetic_windows(
+        200, SyntheticConfig(seed=2, threshold_drift_pct=0.03),
+    )
+    report = run_full_pipeline(
+        grid, ds.windows, min_trades=1, max_degradation_pct=2.0,
+    )
+    assert report.cohort_report is None
+    # Other fields unchanged.
+    assert report.best_config is not None
+    assert report.oos is not None
+
+
+def test_pipeline_cohort_gate_populates_report_when_floor_set() -> None:
+    """With a permissive floor, the gate runs and reports its verdict."""
+    grid = [SweepConfig(min_external_margin_pct=0.001, confidence_slope=25.0)]
+    ds = generate_synthetic_windows(
+        300, SyntheticConfig(seed=3, threshold_drift_pct=0.03),
+    )
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=1, max_degradation_pct=2.0,
+        worst_cohort_floor=-1_000.0,  # ridiculously low → must pass
+        min_cohort_trades=1,
+    )
+    assert report.cohort_report is not None
+    assert isinstance(report.cohort_report, CohortReport)
+    assert report.cohort_report.passed is True
+    # All 24 hour cohorts emitted (some may be empty).
+    assert len(report.cohort_report.cohorts) == 24
+
+
+def test_pipeline_cohort_gate_rejects_when_worst_below_floor() -> None:
+    """With a strict floor, a regime-fragile config must fail the gate.
+
+    Synthetic seed=42 with the wide-grid winner showed wide hour-of-day
+    variance in Sprint 2 Day 9 (worst cohort around -30c on the full
+    500-window dataset). Set a floor at -5c and the gate should reject.
+    """
+    grid = [
+        SweepConfig(
+            min_external_margin_pct=0.005,
+            max_spread_cents=2,
+            max_entry_price_cents=60,
+            target_exit_cents=100,
+            confidence_slope=20.0,
+        ),
+    ]
+    ds = generate_synthetic_windows(500, SyntheticConfig(seed=42))
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=1, max_degradation_pct=2.0,  # loose OOS
+        worst_cohort_floor=-5.0,
+        min_cohort_trades=3,
+    )
+    assert report.cohort_report is not None
+    assert report.cohort_report.passed is False
+    assert report.cohort_report.worst_cohort is not None
+    assert report.cohort_report.worst_mean_pnl < -5.0
+    assert "<" in report.cohort_report.reason
+    # Critically: `best_config` is still populated. The gate is a SIGNAL,
+    # not a side effect on the winner. Caller decides what to do.
+    assert report.best_config is not None
+
+
+def test_pipeline_cohort_gate_min_trades_filter() -> None:
+    """A cohort with 1 unlucky trade shouldn't fail the gate.
+
+    With min_cohort_trades=100, no cohort qualifies and the gate fails
+    with the 'no eligible cohort' reason — distinguishable from a real
+    regime failure."""
+    grid = [SweepConfig(min_external_margin_pct=0.001, confidence_slope=25.0)]
+    ds = generate_synthetic_windows(
+        100, SyntheticConfig(seed=4, threshold_drift_pct=0.03),
+    )
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=1, max_degradation_pct=2.0,
+        worst_cohort_floor=0.0,
+        min_cohort_trades=100,  # impossibly high
+    )
+    assert report.cohort_report is not None
+    assert report.cohort_report.passed is False
+    assert report.cohort_report.worst_cohort is None
+    assert "no cohort with >=100 trades" in report.cohort_report.reason
+
+
+def test_pipeline_cohort_report_none_when_no_winner_picked() -> None:
+    """If no config met min_trades on val, there's no winner to gate —
+    cohort_report stays None even with floor set."""
+    grid = [SweepConfig()]
+    ds = generate_synthetic_windows(20, SyntheticConfig(seed=0))
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=10_000,  # impossibly high → no winner
+        worst_cohort_floor=0.0,
+    )
+    assert report.best_config is None
+    assert report.cohort_report is None
+
+
+def test_cohort_gate_runs_on_full_window_set_not_just_test() -> None:
+    """The cohort gate must use ALL windows, not just the val/test slice.
+
+    Day 9 finding: val + test together were ~40% of windows; the
+    remaining 60% (train) contained the worst regimes the OOS guard
+    didn't see. The gate fix only works if we re-run on the full data.
+    """
+    # With seed=42 / n=500 / Day-8 winner: train slice is bearish (Day 8
+    # journal: -1.82c mean PnL on train). The cohort gate evaluating on
+    # the full 500 should pick up regimes the val+test slices missed.
+    grid = [
+        SweepConfig(
+            min_external_margin_pct=0.005,
+            max_spread_cents=2,
+            max_entry_price_cents=60,
+            target_exit_cents=100,
+            confidence_slope=20.0,
+        ),
+    ]
+    ds = generate_synthetic_windows(500, SyntheticConfig(seed=42))
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=1, max_degradation_pct=2.0,
+        worst_cohort_floor=-100.0,  # so we always pass and can inspect counts
+        min_cohort_trades=1,
+    )
+    assert report.cohort_report is not None
+    total_cohort_trades = sum(
+        c.stats.n_trades for c in report.cohort_report.cohorts
+    )
+    # Full-pipeline test_result is from the held-out 100-window slice (~20%);
+    # cohort total must exceed it because it covers all 500 windows.
+    assert report.test_result is not None
+    assert total_cohort_trades > report.test_result.n_trades
+
+
+def test_cohort_report_worst_is_actually_the_minimum() -> None:
+    """worst_cohort.stats.mean_pnl_per_trade is the min across eligible cohorts."""
+    grid = [SweepConfig(min_external_margin_pct=0.001, confidence_slope=25.0)]
+    ds = generate_synthetic_windows(
+        300, SyntheticConfig(seed=5, threshold_drift_pct=0.03),
+    )
+    report = run_full_pipeline(
+        grid, ds.windows,
+        min_trades=1, max_degradation_pct=2.0,
+        worst_cohort_floor=-1_000.0,  # permissive
+        min_cohort_trades=1,
+    )
+    assert report.cohort_report is not None
+    assert report.cohort_report.worst_cohort is not None
+    eligible_means = [
+        c.stats.mean_pnl_per_trade
+        for c in report.cohort_report.cohorts
+        if c.stats.n_trades >= 1
+    ]
+    assert report.cohort_report.worst_mean_pnl == min(eligible_means)

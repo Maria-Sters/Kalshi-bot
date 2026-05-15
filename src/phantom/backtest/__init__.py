@@ -37,6 +37,7 @@ from phantom.backtest.loaders import (
     generate_hybrid_windows,
 )
 from phantom.backtest.sweep import (
+    CohortReport,
     CvSplit,
     OosCheck,
     SweepConfig,
@@ -61,6 +62,7 @@ __all__ = [
     "BacktestResult",
     "BacktestWindow",
     "Cohort",
+    "CohortReport",
     "CohortStats",
     "CvSplit",
     "FillSimulator",
