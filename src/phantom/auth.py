@@ -40,9 +40,19 @@ class KalshiSigner:
 
     Padding: PSS with MGF1(SHA-256) and salt length = digest length (32 bytes).
     Output: base64-encoded signature.
+
+    Sprint 4 Day 9 (M1) — PEM zeroization: `__init__` accepts both `bytes`
+    and `bytearray` for `private_key_pem`. When a `bytearray` is passed,
+    its contents are zeroed in place right after the key object has been
+    extracted, so the PEM doesn't linger in memory for the signer's
+    lifetime. Python `bytes` are immutable and cannot be zeroed; callers
+    that care about PEM lifetime should pass a `bytearray` (see
+    `Settings.private_key_pem()`, which returns one).
     """
 
-    def __init__(self, access_key_id: str, private_key_pem: bytes) -> None:
+    def __init__(
+        self, access_key_id: str, private_key_pem: bytes | bytearray,
+    ) -> None:
         if not access_key_id:
             raise ValueError("access_key_id must be non-empty")
         key = serialization.load_pem_private_key(private_key_pem, password=None)
@@ -50,6 +60,13 @@ class KalshiSigner:
             raise TypeError("Kalshi requires an RSA private key")
         if key.key_size < 2048:
             raise ValueError(f"RSA key size {key.key_size} is below the 2048-bit minimum")
+        # M1: zero the PEM in place if mutable. The RSAPrivateKey object
+        # we just built is opaque (OpenSSL-backed); it doesn't expose the
+        # raw key material to Python, so this is the last moment we can
+        # erase the PEM bytes from the caller's buffer.
+        if isinstance(private_key_pem, bytearray):
+            for i in range(len(private_key_pem)):
+                private_key_pem[i] = 0
         self._access_key_id = access_key_id
         self._key = key
 

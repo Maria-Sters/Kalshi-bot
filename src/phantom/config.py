@@ -48,11 +48,26 @@ class Settings(BaseSettings):
     def ws_base(self) -> str:
         return _WS_BASE[self.env]
 
-    def private_key_pem(self) -> bytes:
+    def private_key_pem(self) -> bytearray:
+        """Read the private-key PEM as a mutable bytearray.
+
+        Sprint 4 Day 9 (M1): returns `bytearray` so callers (typically
+        `KalshiSigner.__init__`) can zero it after loading the key.
+        The file is read directly into a pre-allocated buffer via
+        `readinto`, so no intermediate immutable `bytes` object holds
+        the secret content. Backward-compatible with anything that
+        accepts the `bytes`/`bytearray` Buffer Protocol — both
+        `KalshiSigner` and `cryptography.serialization.load_pem_private_key`
+        do.
+        """
         path = self.kalshi_private_key_path
         if not path.is_file():
             raise FileNotFoundError(f"Kalshi private key not found at {path}")
-        return path.read_bytes()
+        size = path.stat().st_size
+        buf = bytearray(size)
+        with path.open("rb") as f:
+            f.readinto(buf)
+        return buf
 
     def __repr__(self) -> str:
         kid = self.kalshi_api_key_id

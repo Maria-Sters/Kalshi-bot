@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from phantom.auth import KalshiSigner, canonical_string
+from phantom.config import Env, Settings
 
 
 @pytest.fixture(scope="module")
@@ -255,3 +257,84 @@ def test_canonical_string_for_common_kalshi_endpoints(
 ) -> None:
     """Lock down the exact wire format for endpoints Phase 0 + Sprint 1 use."""
     assert canonical_string(1715702400000, method, path) == expected
+
+
+# -------------------- Sprint 4 Day 9 (M1): PEM zeroization --------------------
+
+def test_signer_zeros_bytearray_pem_after_init(
+    rsa_keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """M1: a mutable bytearray PEM input is zeroed in place after init.
+
+    This is the primary defense — callers that pass a bytearray (e.g.
+    Settings.private_key_pem()) get the secret wiped from memory once
+    the RSAPrivateKey object has been built.
+    """
+    pem_bytes, _ = rsa_keypair
+    pem_mutable = bytearray(pem_bytes)
+    original_len = len(pem_mutable)
+    KalshiSigner("kid", pem_mutable)
+    assert len(pem_mutable) == original_len  # length preserved
+    assert all(b == 0 for b in pem_mutable)  # contents zeroed
+
+
+def test_signer_does_not_modify_immutable_bytes_pem(
+    rsa_keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """Backward compat: passing `bytes` (immutable) still works.
+
+    Python `bytes` can't be zeroed; the signer accepts them for the
+    existing call sites but doesn't attempt to mutate the input.
+    """
+    pem_bytes, _ = rsa_keypair
+    pem_copy = bytes(pem_bytes)  # explicit copy
+    KalshiSigner("kid", pem_copy)
+    assert pem_copy == pem_bytes  # unchanged
+
+
+def test_signer_can_sign_after_bytearray_pem_zeroed(
+    rsa_keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """The key object survives PEM zeroization; sign() still produces valid sigs.
+
+    Confirms that the RSAPrivateKey is independent of the PEM buffer —
+    once load_pem_private_key has returned, the PEM can be wiped without
+    affecting subsequent signs.
+    """
+    pem_bytes, pub = rsa_keypair
+    pem_mutable = bytearray(pem_bytes)
+    signer = KalshiSigner("kid", pem_mutable)
+    assert all(b == 0 for b in pem_mutable)  # PEM gone
+
+    headers = signer.sign("GET", "/x", timestamp_ms=1)
+    sig = base64.b64decode(headers.signature)
+    pub.verify(
+        sig,
+        canonical_string(1, "GET", "/x"),
+        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
+        hashes.SHA256(),
+    )
+
+
+def test_settings_private_key_pem_returns_zeroable_bytearray(
+    rsa_keypair: tuple[bytes, rsa.RSAPublicKey], tmp_path: Path,
+) -> None:
+    """End-to-end M1: Settings → bytearray → signer zeroes it on init."""
+    pem_bytes, _ = rsa_keypair
+    pem_file = tmp_path / "key.pem"
+    pem_file.write_bytes(pem_bytes)
+
+    settings = Settings(
+        env=Env.demo,
+        kalshi_api_key_id="kid-1234567890ab",
+        kalshi_private_key_path=pem_file,
+        anthropic_api_key=None,
+        log_level="INFO",
+    )
+
+    pem_loaded = settings.private_key_pem()
+    assert isinstance(pem_loaded, bytearray)
+    assert bytes(pem_loaded) == pem_bytes  # same content as on disk
+
+    KalshiSigner(settings.kalshi_api_key_id, pem_loaded)
+    assert all(b == 0 for b in pem_loaded)  # signer wiped it
