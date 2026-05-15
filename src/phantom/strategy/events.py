@@ -40,6 +40,12 @@ class Fill:
     The runner converts Kalshi's fill notification into this event. Note
     that `count` is the *just-filled* count, not the total — for partial
     fills, multiple Fill events may arrive for one order.
+
+    `action` distinguishes a buy fill (entering position) from a sell fill
+    (exiting via a placed limit). Defaults to "buy" so Sprint 2 test
+    fixtures that don't specify the field continue to mean "entry fill."
+    Sprint 3 Day 7 introduced the field so multi-leg strategies can ignore
+    sell fills (the runner handles exit-side accounting).
     """
     order_id: str
     client_order_id: str
@@ -48,6 +54,7 @@ class Fill:
     price_cents: int
     count: int
     ts: float
+    action: Literal["buy", "sell"] = "buy"
 
 
 @dataclass(frozen=True, slots=True)

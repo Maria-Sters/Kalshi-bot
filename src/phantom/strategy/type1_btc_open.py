@@ -227,9 +227,15 @@ class Type1BtcWindowOpen:
         at `target_exit_cents`. With a ladder set, emits one sell per
         leg, apportioned via `ExitLadder.allocate`. Legs priced at 100c
         are "hold to resolution" — no order placed.
+
+        Sell-side fills (the legs we placed) are ignored here — the
+        runner handles exit-side PnL accounting. Sprint 2's behavior is
+        preserved because Fill defaults `action="buy"` when not set.
         """
+        if fill.action == "sell":
+            return ()
         if self._position is not None:
-            # Subsequent fills (partial-fill scenarios) — just update count.
+            # Subsequent entry partial fills — just update count.
             # Sprint 3 will refine this; for now keep simple bookkeeping.
             self._position = _OpenPosition(
                 side=self._position.side,

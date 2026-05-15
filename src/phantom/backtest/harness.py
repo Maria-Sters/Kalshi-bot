@@ -152,14 +152,18 @@ def _replay_one_window(
     window: BacktestWindow,
     strategy: Strategy,
     fee_model: KalshiFeeModel,
-) -> tuple[TradeRecord | None, int, int, int]:
-    """Replay one window. Returns (trade, decisions, skips, fills).
+) -> tuple[tuple[TradeRecord, ...], int, int, int]:
+    """Replay one window. Returns (trades, decisions, skips, fills).
 
-    `trade` is None if no fill ever occurred or no entry was placed.
+    `trades` is empty if no entry ever filled. With a multi-leg exit
+    ladder (Sprint 3 Day 6), one window can produce up to N+1 trades
+    (one per filled leg + one for any held-to-resolution remainder).
+    Single-exit and held-to-resolution windows are the N=1 special
+    cases.
     """
     sim = FillSimulator()
     entry: SimulatedFillRecord | None = None
-    exit_fill: SimulatedFillRecord | None = None
+    exit_fills: list[SimulatedFillRecord] = []
     decisions = skips = fill_count = 0
 
     def _process_actions(actions: tuple, _ts: float) -> None:
@@ -218,9 +222,13 @@ def _replay_one_window(
             )
             if record.action == "buy" and entry is None:
                 entry = record
-            elif record.action == "sell" and entry is not None and exit_fill is None:
-                exit_fill = record
-            # Notify the strategy of the fill (may trigger exit planning).
+            elif record.action == "sell" and entry is not None:
+                # Every sell fill is a ladder leg (or the lone single-exit).
+                exit_fills.append(record)
+            # Notify the strategy of the fill. Type 1 ignores sell fills via
+            # `Fill.action`; older Sprint 2 strategies treated every fill as
+            # an entry partial — they keep doing that with the default
+            # action="buy" but new strategies can branch.
             fill_event = Fill(
                 order_id=sf.order_id,
                 client_order_id=sf.client_order_id,
@@ -229,6 +237,7 @@ def _replay_one_window(
                 price_cents=sf.price_cents,
                 count=sf.count,
                 ts=sf.ts,
+                action=sf.action,
             )
             fill_actions = strategy.on_event(
                 fill_event, _view(window, tick, tick.ts, _position_from(entry)),
@@ -246,54 +255,69 @@ def _replay_one_window(
         close_view,
     )
 
-    # 4. Compute trade PnL if we have an entry.
-    trade: TradeRecord | None = None
-    if entry is not None:
-        if exit_fill is not None:
-            # Exited early via a sell fill.
-            exit_price = exit_fill.price_cents
-            outcome: Literal["win_at_close", "loss_at_close", "exited_early"] = "exited_early"
-            fees = (
-                fee_model.per_contract_cents(entry.price_cents)
-                + fee_model.per_contract_cents(exit_price)
-            ) * entry.count
-            # PnL: bought at entry, sold at exit. For yes-side: pnl = exit - entry.
-            # For no-side: same (the position's value moves with no-side mid which is
-            # 100-yes equivalent, but you bought at entry and sold at exit, both in
-            # the no-side's own price space, so the formula is identical).
-            pnl = (exit_price - entry.price_cents) * entry.count - fees
-        else:
-            # Held to resolution. Payout = 100c if side matches resolution, else 0.
-            if window.resolution == "unresolved":
-                # Couldn't realize — record at entry price (zero PnL minus fees).
-                outcome = "exited_early"
-                fees = fee_model.per_contract_cents(entry.price_cents) * entry.count
-                exit_price = entry.price_cents
-                pnl = -fees
-            elif window.resolution == entry.side:
-                outcome = "win_at_close"
-                exit_price = 100
-                fees = fee_model.per_contract_cents(entry.price_cents) * entry.count
-                pnl = (100 - entry.price_cents) * entry.count - fees
-            else:
-                outcome = "loss_at_close"
-                exit_price = 0
-                fees = fee_model.per_contract_cents(entry.price_cents) * entry.count
-                pnl = (0 - entry.price_cents) * entry.count - fees
-        trade = TradeRecord(
+    # 4. Compute PnL. With multi-leg exits, each filled leg becomes its own
+    # TradeRecord (outcome="exited_early"); any unsold remainder resolves
+    # at the window's outcome.
+    if entry is None:
+        return (), decisions, skips, fill_count
+
+    trades: list[TradeRecord] = []
+    entry_fee_per_contract = fee_model.per_contract_cents(entry.price_cents)
+    sold_count = sum(sf.count for sf in exit_fills)
+    held_count = entry.count - sold_count
+
+    # One TradeRecord per filled exit leg.
+    for sf in exit_fills:
+        exit_price = sf.price_cents
+        fees = (
+            entry_fee_per_contract + fee_model.per_contract_cents(exit_price)
+        ) * sf.count
+        # Bought at entry.price_cents, sold at exit_price (both in side-equivalent
+        # cents — same formula for YES and NO; see Sprint 2 comment in original).
+        pnl = (exit_price - entry.price_cents) * sf.count - fees
+        trades.append(TradeRecord(
             market_ticker=window.market_ticker,
             side=entry.side,
             entry_price_cents=entry.price_cents,
             exit_price_cents=exit_price,
-            count=entry.count,
+            count=sf.count,
+            fees_cents=fees,
+            pnl_cents=pnl,
+            outcome="exited_early",
+            entered_at=entry.ts,
+            closed_at=window.window_close_at,
+        ))
+
+    # One TradeRecord for any held-to-resolution remainder.
+    if held_count > 0:
+        outcome: Literal["win_at_close", "loss_at_close", "exited_early"]
+        fees = entry_fee_per_contract * held_count
+        if window.resolution == "unresolved":
+            outcome = "exited_early"
+            exit_price = entry.price_cents
+            pnl = -fees
+        elif window.resolution == entry.side:
+            outcome = "win_at_close"
+            exit_price = 100
+            pnl = (100 - entry.price_cents) * held_count - fees
+        else:
+            outcome = "loss_at_close"
+            exit_price = 0
+            pnl = (0 - entry.price_cents) * held_count - fees
+        trades.append(TradeRecord(
+            market_ticker=window.market_ticker,
+            side=entry.side,
+            entry_price_cents=entry.price_cents,
+            exit_price_cents=exit_price,
+            count=held_count,
             fees_cents=fees,
             pnl_cents=pnl,
             outcome=outcome,
             entered_at=entry.ts,
             closed_at=window.window_close_at,
-        )
+        ))
 
-    return trade, decisions, skips, fill_count
+    return tuple(trades), decisions, skips, fill_count
 
 
 def run_backtest(
@@ -302,18 +326,23 @@ def run_backtest(
     *,
     fee_model: KalshiFeeModel | None = None,
 ) -> BacktestResult:
-    """Replay each window through a fresh strategy; aggregate the results."""
+    """Replay each window through a fresh strategy; aggregate the results.
+
+    With multi-leg exit ladders (Sprint 3 Day 7), one window can produce
+    multiple TradeRecords — one per filled leg plus one for any held
+    remainder. Single-exit and held-to-resolution windows produce
+    exactly one TradeRecord each, matching Sprint 2 behavior.
+    """
     model = fee_model or DEFAULT_FEE_MODEL
     trades: list[TradeRecord] = []
     decisions = skips = fills = 0
     for window in windows:
         strat = strategy_factory()
-        trade, d, s, f = _replay_one_window(window, strat, model)
+        window_trades, d, s, f = _replay_one_window(window, strat, model)
         decisions += d
         skips += s
         fills += f
-        if trade is not None:
-            trades.append(trade)
+        trades.extend(window_trades)
     return BacktestResult(
         windows_replayed=len(windows),
         decisions=decisions,
