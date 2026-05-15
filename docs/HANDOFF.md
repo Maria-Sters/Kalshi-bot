@@ -1,9 +1,9 @@
 # Handoff — Resume mid-Sprint 4
 
-**Last touched:** 2026-05-15 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired, and 9 all committed)
-**Last commit:** `8cb5b2c` — `feat(kalshi): Sprint 4 Day 9 (H3) — TLS cert pinning via CA bundle`
-**Branch state:** 22+ commits ahead of `origin/main` (this commit makes it 23; includes Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a/c/c-wired, 9 M1+H3, and this doc commit)
-**Tests:** 787 passing, ruff clean
+**Last touched:** 2026-05-15 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired, 9 + Sprint 1 backlog FULLY CLEARED)
+**Last commit:** `d53b447` — `feat(pool): Sprint 1 backlog — offline ParquetRecorder compaction`
+**Branch state:** 26+ commits ahead of `origin/main` (this commit makes it 27; includes Sprints 2, 3, all of Sprint 4 a-doable, the full Sprint 1 backlog clear, and this doc commit)
+**Tests:** 797 passing, ruff clean
 **Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). HTTP/2 fix shipped in `c3e1501`; env flip is still operator-driven. See "Backfill failure post-mortem" below.
 
 ---
@@ -413,6 +413,7 @@ tests/
 
 - **Day 7 is done except (b):** (a) HTTP/2 reconnect (`c3e1501`), (c) risk validator enforcement (`ac1395b`), and (c+) validator wired into `run_backtest` (`bf9e668`) all committed. (b) `PHANTOM_ENV=prod` in `.env` + backfill retry remains operator-driven (real-money implication).
 - **Day 9 (M1+H3) shipped:** PEM zeroization (`2e01863`) + TLS cert pinning mechanism (`8cb5b2c`). H3 has an operator-provisioning step (extract Kalshi's cert chain into a PEM bundle and point `PHANTOM_KALSHI_TLS_CA_BUNDLE` at it); without that step, TLS still works via OS trust store but no pinning is in effect.
+- **Sprint 1 backlog FULLY cleared:** the four items deferred from Phase 0 audits / Sprint 1 are all now shipped — M1 PEM zeroization (`2e01863`), H3 TLS pinning (`8cb5b2c`), received_at_ms on AcceptedTick (`431b7e6`), and offline recorder compaction (`d53b447` + `scripts/compact_recorder.py`). All four had "must clear before Sprint 5 launch" status; that pre-launch gate is now satisfied.
 - **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing real trade data, which requires the (b) env flip above.
 - **Live integration acceptance run** for Sprint 1 — still operator-driven; closes `sprint-1-complete` tag (still held).
 - **Ladder calibration on real data (Day 9 stretch)** — depends on Day 8 sweep results.
@@ -432,7 +433,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 787 passed
+uv run pytest -q               # → 797 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -462,6 +463,10 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+d53b447  feat(pool): Sprint 1 backlog — offline ParquetRecorder compaction
+431b7e6  feat(pool): Sprint 1 backlog — received_at_ms on AcceptedTick
+ea7e848  fix(scripts): probe_settled_markets — replace '→' with '->' for Windows charmap
+273fb5d  docs: update HANDOFF.md after Sprint 4 Day 9 (M1+H3) shipped
 8cb5b2c  feat(kalshi): Sprint 4 Day 9 (H3) — TLS cert pinning via CA bundle
 2e01863  feat(auth): Sprint 4 Day 9 (M1) — PEM zeroization defense in depth
 e3aa608  docs: update HANDOFF.md after Sprint 4 Day 7 (a)+(c)+(c+) shipped
