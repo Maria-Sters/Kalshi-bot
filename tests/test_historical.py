@@ -10,10 +10,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from phantom.auth import KalshiSigner
 from phantom.kalshi.historical import (
     DEFAULT_CUTOFF_DAYS,
+    HistoricalCutoff,
+    HistoricalMarketsRouter,
     HistoricalRouter,
     Trade,
     _dedupe_trades,
     _parse_trade,
+    _parse_ts_to_ms,
+    get_historical_cutoff,
 )
 from phantom.kalshi.rest import KalshiREST
 
@@ -256,3 +260,171 @@ def test_router_cutoff_ms_uses_injected_clock(signer: KalshiSigner) -> None:
     router = HistoricalRouter(rest, cutoff_days=90, clock=lambda: 1_000_000.0)
     expected = int((1_000_000.0 - 90 * 86400) * 1000)
     assert router.cutoff_ms() == expected
+
+
+# -------------------- Sprint 4: _parse_ts_to_ms --------------------
+
+def _expected_ms(iso: str) -> int:
+    """Reference parse for test expectations."""
+    from datetime import datetime
+    s = iso[:-1] + "+00:00" if iso.endswith("Z") else iso
+    return int(datetime.fromisoformat(s).timestamp() * 1000)
+
+
+def test_parse_ts_to_ms_handles_iso_string() -> None:
+    iso = "2026-05-14T17:00:00Z"
+    assert _parse_ts_to_ms(iso) == _expected_ms(iso)
+
+
+def test_parse_ts_to_ms_handles_ms_integer() -> None:
+    """Values > 1e12 are assumed to be ms already."""
+    assert _parse_ts_to_ms(1779296400000) == 1779296400000
+
+
+def test_parse_ts_to_ms_handles_seconds_float() -> None:
+    """Values < 1e12 are assumed to be seconds; multiplied to ms."""
+    assert _parse_ts_to_ms(1779296400.0) == 1779296400000
+
+
+def test_parse_ts_to_ms_handles_iso_with_offset() -> None:
+    iso = "2026-05-14T17:00:00+00:00"
+    assert _parse_ts_to_ms(iso) == _expected_ms(iso)
+
+
+def test_parse_ts_to_ms_returns_zero_on_garbage() -> None:
+    assert _parse_ts_to_ms("not-a-date") == 0
+    assert _parse_ts_to_ms(None) == 0
+    assert _parse_ts_to_ms([1, 2, 3]) == 0
+
+
+# -------------------- Sprint 4: get_historical_cutoff --------------------
+
+async def test_get_historical_cutoff_parses_response(signer: KalshiSigner) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "market_settled_ts": "2026-02-13T00:00:00Z",
+            "trades_created_ts": "2026-02-13T00:00:00Z",
+        })
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        cutoff = await get_historical_cutoff(rest)
+    assert isinstance(cutoff, HistoricalCutoff)
+    # 2026-02-13T00:00:00Z = 1770940800000 ms
+    assert cutoff.market_settled_ms == 1770940800000
+    assert cutoff.trades_created_ms == 1770940800000
+
+
+async def test_get_historical_cutoff_handles_malformed_response(
+    signer: KalshiSigner,
+) -> None:
+    """Defensive: server returns 200 with garbage body; we get zeros, not crash."""
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"foo": "bar"})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        cutoff = await get_historical_cutoff(rest)
+    assert cutoff.market_settled_ms == 0
+    assert cutoff.trades_created_ms == 0
+
+
+# -------------------- Sprint 4: HistoricalMarketsRouter --------------------
+
+def _markets_response(
+    markets: list[dict[str, Any]], cursor: str = "",
+) -> dict[str, Any]:
+    return {"markets": markets, "cursor": cursor}
+
+
+def _market_dict(ticker: str, status: str = "settled") -> dict[str, Any]:
+    return {
+        "ticker": ticker, "status": status,
+        "volume": 0, "open_interest": 0,
+        "close_time": "2026-04-01T17:00:00Z",
+    }
+
+
+async def test_router_walks_settled_then_historical_pages(signer: KalshiSigner) -> None:
+    """Sources are paginated; both have to be exhausted; results dedupe by ticker."""
+    # 4 calls expected total:
+    #   1. /markets?status=settled cursor=None  → page 1 with cursor "p2"
+    #   2. /markets?status=settled cursor=p2    → final page (cursor "")
+    #   3. /historical/markets cursor=None      → page 1 with cursor "h2"
+    #   4. /historical/markets cursor=h2        → final page (cursor "")
+    seen_paths: list[str] = []
+    responses = iter([
+        _markets_response([_market_dict("R1"), _market_dict("R2")], cursor="p2"),
+        _markets_response([_market_dict("R3")], cursor=""),
+        _markets_response([_market_dict("H1"), _market_dict("H2")], cursor="h2"),
+        _markets_response([_market_dict("H3")], cursor=""),
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json=next(responses))
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalMarketsRouter(rest)
+        all_settled = await router.list_all_settled("KXBTC")
+
+    # All 6 unique tickers in order: recent first, then historical.
+    assert [c.ticker for c in all_settled] == ["R1", "R2", "R3", "H1", "H2", "H3"]
+    # 2 calls to /markets (recent, NOT /historical/markets) + 2 to /historical/markets.
+    recent_calls = sum(1 for p in seen_paths if p.endswith("/markets") and "/historical/" not in p)
+    historical_calls = sum(1 for p in seen_paths if "/historical/markets" in p)
+    assert recent_calls == 2
+    assert historical_calls == 2
+
+
+async def test_router_dedupes_tickers_appearing_in_both_sources(
+    signer: KalshiSigner,
+) -> None:
+    """If a ticker shows up in both /markets?status=settled and
+    /historical/markets (e.g., during a cutoff-rotation window), we dedupe."""
+    responses = iter([
+        _markets_response([_market_dict("OVERLAP"), _market_dict("RECENT-ONLY")], ""),
+        _markets_response([_market_dict("OVERLAP"), _market_dict("OLD-ONLY")], ""),
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalMarketsRouter(rest)
+        out = await router.list_all_settled("KXBTC")
+
+    tickers = [c.ticker for c in out]
+    assert sorted(tickers) == ["OLD-ONLY", "OVERLAP", "RECENT-ONLY"]
+    # OVERLAP appears in both responses but only once in output.
+    assert tickers.count("OVERLAP") == 1
+    # Order preserves "recent first" insertion: OVERLAP appears before OLD-ONLY.
+    assert tickers.index("OVERLAP") < tickers.index("OLD-ONLY")
+
+
+async def test_router_handles_empty_series(signer: KalshiSigner) -> None:
+    responses = iter([
+        _markets_response([], ""),
+        _markets_response([], ""),
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalMarketsRouter(rest)
+        out = await router.list_all_settled("KXBTC-NOSUCH")
+    assert out == []

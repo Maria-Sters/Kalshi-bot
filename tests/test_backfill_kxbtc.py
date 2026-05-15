@@ -192,3 +192,44 @@ def test_parse_args_custom() -> None:
     args = bf._parse_args(["--series", "KXSPX", "--months", "6"])
     assert args.series == "KXSPX"
     assert args.months == 6
+
+
+# -------------------- Sprint 4: close_time date-range filter --------------------
+
+def test_parse_close_time_ms_iso() -> None:
+    # 2026-04-01T17:00:00Z
+    ms = bf._parse_close_time_ms("2026-04-01T17:00:00Z")
+    assert ms is not None and ms > 0
+
+
+def test_parse_close_time_ms_with_offset() -> None:
+    ms = bf._parse_close_time_ms("2026-04-01T17:00:00+00:00")
+    assert ms is not None and ms > 0
+
+
+def test_parse_close_time_ms_empty_and_garbage() -> None:
+    assert bf._parse_close_time_ms("") is None
+    assert bf._parse_close_time_ms("not-a-date") is None
+
+
+def test_within_range_uses_close_time() -> None:
+    from phantom.kalshi.discovery import MarketCandidate
+    in_range = MarketCandidate(
+        ticker="IN", status="settled", volume=0, open_interest=0,
+        close_time="2026-04-15T17:00:00Z",
+    )
+    out_of_range = MarketCandidate(
+        ticker="OUT", status="settled", volume=0, open_interest=0,
+        close_time="2027-01-01T00:00:00Z",
+    )
+    no_time = MarketCandidate(
+        ticker="NONE", status="settled", volume=0, open_interest=0,
+        close_time="",
+    )
+    start_ms = bf._parse_close_time_ms("2026-04-01T00:00:00Z")
+    end_ms = bf._parse_close_time_ms("2026-05-01T00:00:00Z")
+    assert start_ms is not None and end_ms is not None
+    assert bf._within_range(in_range, start_ms, end_ms) is True
+    assert bf._within_range(out_of_range, start_ms, end_ms) is False
+    # Missing close_time excludes the candidate.
+    assert bf._within_range(no_time, start_ms, end_ms) is False

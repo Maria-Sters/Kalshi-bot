@@ -80,6 +80,95 @@ async def list_active_markets(
     return candidates
 
 
+async def list_settled_markets(
+    rest: KalshiREST,
+    *,
+    series_ticker: str,
+    limit: int = 200,
+    cursor: str | None = None,
+) -> tuple[list[MarketCandidate], str | None]:
+    """Return one page of settled markets in the series (within the rolling cutoff).
+
+    Sprint 4 Day 1-2. Kalshi's `/markets` endpoint accepts `status=settled`
+    for markets that have been resolved but are still in the live database
+    (i.e., settled within the rolling historical cutoff — typically ~90 days).
+    Older settled markets live on `/historical/markets`; see
+    `list_historical_markets` for that path.
+
+    Returns `(candidates, next_cursor)`. `next_cursor` is `None` when the
+    last page has been returned. Callers paginate by passing the previous
+    `next_cursor` until it's `None`.
+    """
+    params: dict[str, str | int] = {
+        "series_ticker": series_ticker,
+        "status": "settled",
+        "limit": limit,
+    }
+    if cursor:
+        params["cursor"] = cursor
+    data = await rest._request("GET", "/markets", params=params)
+    candidates = _parse_markets(data)
+    next_cursor = _parse_cursor(data)
+    return candidates, next_cursor
+
+
+async def list_historical_markets(
+    rest: KalshiREST,
+    *,
+    series_ticker: str,
+    limit: int = 200,
+    cursor: str | None = None,
+) -> tuple[list[MarketCandidate], str | None]:
+    """Return one page of historical markets (settled before the rolling cutoff).
+
+    Sprint 4 Day 1-2. Kalshi archives markets that settled long ago into
+    `/historical/markets`. The response schema matches `/markets` (it's
+    `GetMarketsResponse` per the OpenAPI spec).
+
+    Returns `(candidates, next_cursor)`. `next_cursor` is `None` when the
+    last page has been returned.
+    """
+    params: dict[str, str | int] = {
+        "series_ticker": series_ticker,
+        "limit": limit,
+    }
+    if cursor:
+        params["cursor"] = cursor
+    data = await rest._request("GET", "/historical/markets", params=params)
+    candidates = _parse_markets(data)
+    next_cursor = _parse_cursor(data)
+    return candidates, next_cursor
+
+
+def _parse_markets(data: object) -> list[MarketCandidate]:
+    """Shared parser for both `/markets` and `/historical/markets` responses."""
+    raw = data.get("markets") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[MarketCandidate] = []
+    for m in raw:
+        if not isinstance(m, dict):
+            continue
+        cand = _candidate_from_dict(m)
+        if cand is not None:
+            out.append(cand)
+    return out
+
+
+def _parse_cursor(data: object) -> str | None:
+    """Extract the next-page cursor from a Kalshi paginated response.
+
+    Empty string is treated as `None` (Kalshi returns "" to signal "no more
+    pages"). Missing cursor field also treated as `None`.
+    """
+    if not isinstance(data, dict):
+        return None
+    cursor = data.get("cursor")
+    if not isinstance(cursor, str) or not cursor:
+        return None
+    return cursor
+
+
 async def find_active_btc_market(
     rest: KalshiREST,
     *,

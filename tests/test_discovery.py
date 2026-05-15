@@ -12,8 +12,12 @@ from phantom.kalshi.discovery import (
     MarketCandidate,
     NoActiveMarketsError,
     _candidate_from_dict,
+    _parse_cursor,
+    _parse_markets,
     find_active_btc_market,
     list_active_markets,
+    list_historical_markets,
+    list_settled_markets,
 )
 from phantom.kalshi.rest import KalshiREST
 
@@ -169,3 +173,160 @@ def test_market_candidate_is_immutable() -> None:
     )
     with pytest.raises((AttributeError, Exception)):  # frozen dataclass
         c.volume = 99  # type: ignore[misc]
+
+
+# -------------------- Sprint 4: _parse_markets + _parse_cursor --------------------
+
+def test_parse_markets_handles_list_response() -> None:
+    out = _parse_markets({"markets": [
+        {"ticker": "A", "status": "settled"},
+        {"ticker": "B", "status": "settled"},
+    ]})
+    assert [c.ticker for c in out] == ["A", "B"]
+
+
+def test_parse_markets_empty_or_malformed() -> None:
+    assert _parse_markets({}) == []
+    assert _parse_markets({"markets": "not-a-list"}) == []
+    assert _parse_markets({"markets": [None, "string", 42]}) == []  # type: ignore[list-item]
+    assert _parse_markets("not-a-dict") == []
+
+
+def test_parse_cursor_returns_string_or_none() -> None:
+    assert _parse_cursor({"cursor": "next-page-token"}) == "next-page-token"
+    assert _parse_cursor({"cursor": ""}) is None
+    assert _parse_cursor({"cursor": None}) is None
+    assert _parse_cursor({}) is None
+    assert _parse_cursor("not-a-dict") is None
+
+
+# -------------------- Sprint 4: list_settled_markets (pagination) --------------------
+
+def _mock_paginated_handler(pages: list[tuple[list[dict], str]]):
+    """Return an httpx handler that yields canned (markets, cursor) per call.
+
+    `pages` is a list of (markets_list, cursor_string) tuples. The handler
+    returns them in order, regardless of which path/params were requested
+    — tests assert on call count/order separately.
+    """
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        idx = call_count["n"]
+        call_count["n"] += 1
+        if idx >= len(pages):
+            return httpx.Response(200, json={"markets": [], "cursor": ""})
+        markets, cursor = pages[idx]
+        return httpx.Response(200, json={"markets": markets, "cursor": cursor})
+
+    handler.call_count = call_count  # type: ignore[attr-defined]
+    return handler
+
+
+async def test_list_settled_markets_single_page(signer: KalshiSigner) -> None:
+    handler = _mock_paginated_handler([
+        ([_market("A", status="settled"), _market("B", status="settled")], ""),
+    ])
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        cands, cursor = await list_settled_markets(rest, series_ticker="KXBTC")
+    assert [c.ticker for c in cands] == ["A", "B"]
+    assert cursor is None
+
+
+async def test_list_settled_markets_passes_cursor_param(signer: KalshiSigner) -> None:
+    seen_cursors: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cursors.append(request.url.params.get("cursor"))
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_settled_markets(rest, series_ticker="KXBTC", cursor="abc123")
+    assert seen_cursors == ["abc123"]
+
+
+async def test_list_settled_markets_sends_status_settled(signer: KalshiSigner) -> None:
+    seen_status: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_status.append(request.url.params.get("status"))
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_settled_markets(rest, series_ticker="KXBTC")
+    assert seen_status == ["settled"]
+
+
+async def test_list_settled_markets_returns_next_cursor(signer: KalshiSigner) -> None:
+    handler = _mock_paginated_handler([
+        ([_market("A", status="settled")], "page-2-cursor"),
+    ])
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        cands, cursor = await list_settled_markets(rest, series_ticker="KXBTC")
+    assert cands[0].ticker == "A"
+    assert cursor == "page-2-cursor"
+
+
+# -------------------- Sprint 4: list_historical_markets --------------------
+
+async def test_list_historical_markets_targets_correct_path(signer: KalshiSigner) -> None:
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_historical_markets(rest, series_ticker="KXBTC")
+    # KalshiREST prefixes /trade-api/v2 to the path.
+    assert any("/historical/markets" in p for p in seen_paths), seen_paths
+
+
+async def test_list_historical_markets_does_not_send_status_param(
+    signer: KalshiSigner,
+) -> None:
+    """The historical endpoint doesn't filter by status (all markets there
+    are settled by definition)."""
+    seen_status: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_status.append(request.url.params.get("status"))
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_historical_markets(rest, series_ticker="KXBTC")
+    assert seen_status == [None]
+
+
+async def test_list_historical_markets_returns_candidates_and_cursor(
+    signer: KalshiSigner,
+) -> None:
+    handler = _mock_paginated_handler([
+        ([_market("OLD-1", status="settled"), _market("OLD-2", status="settled")],
+         "next-cursor"),
+    ])
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        cands, cursor = await list_historical_markets(rest, series_ticker="KXBTC")
+    assert [c.ticker for c in cands] == ["OLD-1", "OLD-2"]
+    assert cursor == "next-cursor"

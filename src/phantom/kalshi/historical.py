@@ -8,6 +8,10 @@ query both and merge.
 This module abstracts the routing so callers (backfill scripts, backtest
 harnesses) say "give me trades for ticker X between timestamps A and B"
 and never have to think about which endpoint serves which range.
+
+Sprint 4 Day 1-2 adds market enumeration: `HistoricalMarketsRouter` walks
+both `/markets?status=settled` (recent) and `/historical/markets` (older)
+to give callers a complete list of historical markets in a series.
 """
 from __future__ import annotations
 
@@ -17,6 +21,11 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any, Literal
 
+from phantom.kalshi.discovery import (
+    MarketCandidate,
+    list_historical_markets,
+    list_settled_markets,
+)
 from phantom.kalshi.rest import KalshiAPIError, KalshiREST
 from phantom.logging import get_logger
 
@@ -25,6 +34,126 @@ log = get_logger(__name__)
 
 DEFAULT_CUTOFF_DAYS = 90
 TradeSide = Literal["yes", "no"]
+
+
+# -------------------- Sprint 4: dynamic cutoff + market enumeration --------------------
+
+@dataclass(frozen=True, slots=True)
+class HistoricalCutoff:
+    """Result of `GET /historical/cutoff` (Sprint 4 Day 1-2).
+
+    Both timestamps are epoch milliseconds. Markets settled before
+    `market_settled_ms` (and their candlesticks) live on
+    `/historical/markets`. Trades filled before `trades_created_ms` live
+    on `/historical/trades`.
+    """
+    market_settled_ms: int
+    trades_created_ms: int
+
+
+def _parse_ts_to_ms(value: object) -> int:
+    """Parse an ISO-8601 string or a numeric ms/seconds value into epoch ms."""
+    if isinstance(value, int | float):
+        # Heuristic: > 1e12 means ms already; else seconds.
+        return int(value) if value > 1e12 else int(value * 1000)
+    if isinstance(value, str):
+        from datetime import datetime
+        s = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            return int(datetime.fromisoformat(s).timestamp() * 1000)
+        except ValueError:
+            return 0
+    return 0
+
+
+async def get_historical_cutoff(rest: KalshiREST) -> HistoricalCutoff:
+    """Query Kalshi for the current historical-vs-live cutoff timestamps.
+
+    Replaces Sprint 1's hardcoded `DEFAULT_CUTOFF_DAYS=90` default. Kalshi
+    rotates the cutoff and the actual boundary moves with it; callers that
+    want exact routing should use this instead of approximating.
+    """
+    data = await rest._request("GET", "/historical/cutoff")
+    if not isinstance(data, dict):
+        return HistoricalCutoff(market_settled_ms=0, trades_created_ms=0)
+    return HistoricalCutoff(
+        market_settled_ms=_parse_ts_to_ms(data.get("market_settled_ts")),
+        trades_created_ms=_parse_ts_to_ms(data.get("trades_created_ts")),
+    )
+
+
+class HistoricalMarketsRouter:
+    """Enumerate ALL settled markets in a series across the cutoff (Sprint 4 Day 1-2).
+
+    Sprint 1's `list_active_markets` only returns currently-active markets.
+    For historical backfill we need every settled market in the series,
+    spanning both the recent (`/markets?status=settled`) and archived
+    (`/historical/markets`) sources. This class walks both, paginating
+    each, and de-dupes on ticker.
+    """
+
+    def __init__(self, rest: KalshiREST) -> None:
+        self._rest = rest
+
+    async def list_all_settled(
+        self,
+        series_ticker: str,
+        *,
+        page_limit: int = 200,
+    ) -> list[MarketCandidate]:
+        """Return every settled market in `series_ticker`, recent + archived.
+
+        Pagination terminates when the source returns `next_cursor=None`.
+        Order is "recent first, then archived" within de-dup; callers that
+        need chronological order should sort by `close_time` after.
+        """
+        seen: set[str] = set()
+        out: list[MarketCandidate] = []
+
+        # 1. Recent settled markets (within rolling cutoff).
+        cursor: str | None = None
+        recent_pages = 0
+        while True:
+            page, cursor = await list_settled_markets(
+                self._rest,
+                series_ticker=series_ticker,
+                limit=page_limit,
+                cursor=cursor,
+            )
+            recent_pages += 1
+            for c in page:
+                if c.ticker not in seen:
+                    seen.add(c.ticker)
+                    out.append(c)
+            if not cursor:
+                break
+
+        # 2. Archived markets (older than the cutoff).
+        cursor = None
+        historical_pages = 0
+        while True:
+            page, cursor = await list_historical_markets(
+                self._rest,
+                series_ticker=series_ticker,
+                limit=page_limit,
+                cursor=cursor,
+            )
+            historical_pages += 1
+            for c in page:
+                if c.ticker not in seen:
+                    seen.add(c.ticker)
+                    out.append(c)
+            if not cursor:
+                break
+
+        log.info(
+            "historical_markets_enumerated",
+            series=series_ticker,
+            total=len(out),
+            recent_pages=recent_pages,
+            historical_pages=historical_pages,
+        )
+        return out
 
 
 @dataclass(frozen=True, slots=True)

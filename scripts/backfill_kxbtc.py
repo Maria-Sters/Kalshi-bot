@@ -1,13 +1,20 @@
 """KXBTC historical backfill to DuckDB.
 
-Pulls Kalshi trades for the KXBTC series across a date range and persists
-them to a DuckDB table. Resumable: tracks per-ticker progress in a
-checkpoint table so reruns skip already-fetched ranges.
+Pulls Kalshi trades for **every settled** market in the KXBTC series and
+persists them to a DuckDB table. Resumable: tracks per-ticker progress in
+a checkpoint table so reruns skip already-fetched ranges.
+
+Sprint 4 Day 1-2 redesign: Sprint 1's original script enumerated
+`status="open"` markets only — currently-active, future-dated markets
+with no trade history. This rewrite uses `HistoricalMarketsRouter` to
+enumerate ALL settled KXBTC markets (recent + archived), then queries
+`/historical/trades` per ticker. The `[start, end]` date range filters
+markets by their `close_time`.
 
 Usage:
-    uv run python scripts/backfill_kxbtc.py --months 18
-    uv run python scripts/backfill_kxbtc.py --start 2024-11-01 --end 2025-01-31
-    uv run python scripts/backfill_kxbtc.py --db data/backfill.duckdb --series KXBTC
+    uv run python scripts/backfill_kxbtc.py --months 6
+    uv run python scripts/backfill_kxbtc.py --start 2025-11-01 --end 2026-05-01
+    uv run python scripts/backfill_kxbtc.py --db data/kxbtc.duckdb --series KXBTC
 
 DuckDB schema:
     trades(
@@ -24,10 +31,9 @@ DuckDB schema:
         fetched_at TIMESTAMP
     )
 
-The script does not actually run live Kalshi API calls in unit tests;
-production usage requires a populated .env. The orchestration logic
-(date chunking, ticker enumeration, checkpoint reads/writes) is tested
-in tests/test_backfill_kxbtc.py against an in-memory DuckDB.
+The orchestration logic (market enumeration, date chunking, checkpoint
+reads/writes) is tested in tests/test_backfill_kxbtc.py against in-memory
+DuckDB + httpx.MockTransport. Live Kalshi API access is operator-driven.
 """
 from __future__ import annotations
 
@@ -42,8 +48,8 @@ import duckdb
 
 from phantom.auth import KalshiSigner
 from phantom.config import load
-from phantom.kalshi.discovery import list_active_markets
-from phantom.kalshi.historical import HistoricalRouter, Trade
+from phantom.kalshi.discovery import MarketCandidate
+from phantom.kalshi.historical import HistoricalMarketsRouter, HistoricalRouter, Trade
 from phantom.kalshi.rest import KalshiREST
 from phantom.logging import configure_logging, get_logger
 
@@ -196,6 +202,31 @@ async def backfill_one_ticker(
     return inserted_total
 
 
+def _parse_close_time_ms(value: str) -> int | None:
+    """Parse a Kalshi `close_time` ISO-8601 string into epoch ms.
+
+    Returns None for unparseable / empty strings (those markets get filtered
+    out of date-range matching).
+    """
+    if not value:
+        return None
+    s = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        return int(datetime.fromisoformat(s).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _within_range(
+    cand: MarketCandidate, start_ms: int, end_ms: int,
+) -> bool:
+    """True iff the candidate's close_time falls within [start_ms, end_ms]."""
+    cm = _parse_close_time_ms(cand.close_time)
+    if cm is None:
+        return False
+    return start_ms <= cm <= end_ms
+
+
 async def backfill_series(
     rest: KalshiREST,
     db_path: Path,
@@ -205,7 +236,13 @@ async def backfill_series(
     start_iso: str | None = None,
     end_iso: str | None = None,
 ) -> int:
-    """Backfill every active market in `series_ticker` over the given range."""
+    """Backfill every SETTLED market in `series_ticker` whose close_time
+    falls within the date range.
+
+    Sprint 4 Day 1-2: enumerates via `HistoricalMarketsRouter.list_all_settled`
+    so we get both recent settled (within Kalshi's rolling cutoff) and
+    archived markets. Date-range filter applies to each market's `close_time`.
+    """
     if end_iso:
         end_dt = datetime.fromisoformat(end_iso).replace(tzinfo=UTC)
     else:
@@ -219,22 +256,28 @@ async def backfill_series(
     end_ms = int(end_dt.timestamp() * 1000)
 
     conn = open_duckdb(db_path)
-    router = HistoricalRouter(rest)
-    candidates = await list_active_markets(rest, series_ticker=series_ticker, limit=200)
+    markets_router = HistoricalMarketsRouter(rest)
+    trades_router = HistoricalRouter(rest)
+    all_candidates = await markets_router.list_all_settled(
+        series_ticker, page_limit=200,
+    )
+    in_range = [c for c in all_candidates if _within_range(c, start_ms, end_ms)]
     log.info(
         "backfill_start",
-        series=series_ticker, tickers=len(candidates),
+        series=series_ticker,
+        all_settled=len(all_candidates),
+        in_range=len(in_range),
         start_ms=start_ms, end_ms=end_ms,
     )
 
     total_inserted = 0
-    for cand in candidates:
+    for cand in in_range:
         n = await backfill_one_ticker(
-            router, conn, cand.ticker, start_ms, end_ms,
+            trades_router, conn, cand.ticker, start_ms, end_ms,
         )
         total_inserted += n
     conn.close()
-    log.info("backfill_done", inserted=total_inserted)
+    log.info("backfill_done", inserted=total_inserted, markets=len(in_range))
     return total_inserted
 
 
