@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import ssl
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -368,3 +370,122 @@ async def test_reconnect_replaces_inner_client_instance(
 
     assert first_client is not second_client
     assert calls == 2
+
+
+# -------------------- Day 9 (H3): TLS cert pinning via CA bundle --------------------
+
+def _self_signed_cert_pem(private_key: rsa.RSAPrivateKey) -> bytes:
+    """Generate a 1-day self-signed X.509 cert from an RSA key, PEM-encoded.
+
+    Used to build real PEM bundles for the cert-pinning tests so that
+    `ssl.create_default_context(cafile=...)` accepts the file.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+
+    subject = issuer = x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, "test-ca"),
+    ])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(UTC))
+        .not_valid_after(datetime.now(UTC) + timedelta(days=1))
+        .sign(private_key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+def test_rest_default_verify_is_true_when_no_ca_bundle(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """Default behavior (no ca_bundle): httpx uses the OS / certifi trust store."""
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    rest = KalshiREST(DEMO_BASE, signer)
+    assert rest._client_kwargs["verify"] is True
+
+
+def test_rest_with_ssl_context_passes_through(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """ca_bundle=ssl.SSLContext is used verbatim — identity preserved."""
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    ctx = ssl.create_default_context()
+    rest = KalshiREST(DEMO_BASE, signer, ca_bundle=ctx)
+    assert rest._client_kwargs["verify"] is ctx
+
+
+def test_rest_with_ca_bundle_path_builds_ssl_context_from_pem(
+    keypair: tuple[bytes, rsa.RSAPublicKey], tmp_path: Path,
+) -> None:
+    """ca_bundle=Path with a real PEM → an ssl.SSLContext built from it.
+
+    Uses a self-signed cert generated from the test's RSA keypair so the
+    file is a real, loadable PEM bundle.
+    """
+    pem_bytes, _ = keypair
+    signer = KalshiSigner("kid", pem_bytes)
+    private_key = serialization.load_pem_private_key(pem_bytes, password=None)
+    assert isinstance(private_key, rsa.RSAPrivateKey)
+
+    bundle_path = tmp_path / "ca.pem"
+    bundle_path.write_bytes(_self_signed_cert_pem(private_key))
+
+    rest = KalshiREST(DEMO_BASE, signer, ca_bundle=bundle_path)
+    verify = rest._client_kwargs["verify"]
+    assert isinstance(verify, ssl.SSLContext)
+    assert verify.verify_mode == ssl.CERT_REQUIRED
+    assert verify.check_hostname is True
+
+
+def test_rest_with_nonexistent_ca_bundle_raises(
+    keypair: tuple[bytes, rsa.RSAPublicKey], tmp_path: Path,
+) -> None:
+    """A bogus ca_bundle path fails fast at KalshiREST construction.
+
+    Fail-fast is the right behavior: the operator should know their
+    pinning config is broken before any traffic flies.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    bogus = tmp_path / "does-not-exist.pem"
+    with pytest.raises(FileNotFoundError):
+        KalshiREST(DEMO_BASE, signer, ca_bundle=bogus)
+
+
+async def test_rest_ca_bundle_preserved_across_reconnect(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """The pinned SSLContext survives a RemoteProtocolError reconnect.
+
+    Regression guard: `_reconnect_client` rebuilds the client from
+    `_client_kwargs`, so the pinning must persist across the rebuild —
+    otherwise a single GoAway could downgrade the next connection to
+    the OS trust store mid-session.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    pinned_ctx = ssl.create_default_context()
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError("goaway")
+        return httpx.Response(200, json={"balance": 0, "payout": 0})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        DEMO_BASE, signer, transport=transport, ca_bundle=pinned_ctx,
+    ) as rest:
+        await rest.get_balance()
+        # After reconnect, the new client must still pin to the same context.
+        assert rest._client_kwargs["verify"] is pinned_ctx

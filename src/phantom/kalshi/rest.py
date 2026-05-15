@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+import ssl
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -87,6 +89,7 @@ class KalshiREST:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         limits: httpx.Limits | None = None,
+        ca_bundle: ssl.SSLContext | str | Path | None = None,
     ) -> None:
         base = httpx.URL(base_url)
         if not base.scheme.startswith("https"):
@@ -94,6 +97,30 @@ class KalshiREST:
         self._base = base
         self._path_prefix = base.path.rstrip("/")
         self._signer = signer
+        # Sprint 4 Day 9 (H3) — TLS cert pinning via CA-bundle restriction.
+        # If `ca_bundle` is set, the inner httpx client uses an SSLContext
+        # whose trust chain is restricted to the supplied bundle (rather
+        # than the OS / certifi trust store). A MITM with a cert signed
+        # by any other CA fails the handshake.
+        #
+        # Accepted forms:
+        #   - None (default): no pinning; httpx uses the OS trust store.
+        #   - str | Path: path to a PEM bundle; loaded via
+        #     ssl.create_default_context(cafile=...). Operator populates
+        #     it via `openssl s_client -connect api.elections.kalshi.com:443
+        #     -showcerts` → concatenate the chain into a PEM → set
+        #     `PHANTOM_KALSHI_TLS_CA_BUNDLE=<path>` in `.env`.
+        #   - ssl.SSLContext: a fully-constructed context, used as-is.
+        #     Useful for tests and for advanced cases (cipher restriction,
+        #     SPKI hash verification via a load_verify_locations callback,
+        #     etc.).
+        verify_arg: ssl.SSLContext | bool
+        if ca_bundle is None:
+            verify_arg = True
+        elif isinstance(ca_bundle, ssl.SSLContext):
+            verify_arg = ca_bundle
+        else:
+            verify_arg = ssl.create_default_context(cafile=str(ca_bundle))
         # Stash the client kwargs so _reconnect_client can recreate
         # the inner httpx.AsyncClient with the same config (notably the
         # transport, which tests reuse across reconnects).
@@ -101,7 +128,7 @@ class KalshiREST:
             "http2": True,
             "timeout": timeout_s,
             "headers": {"Accept": "application/json", "User-Agent": "phantom-copy/0.0.1"},
-            "verify": True,
+            "verify": verify_arg,
             "transport": transport,
             "limits": limits or _DEFAULT_LIMITS,
         }

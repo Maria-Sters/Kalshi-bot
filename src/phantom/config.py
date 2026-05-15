@@ -36,6 +36,15 @@ class Settings(BaseSettings):
     kalshi_api_key_id: str = Field(min_length=1)
     kalshi_private_key_path: Path
 
+    # Sprint 4 Day 9 (H3) — TLS cert pinning. When set, KalshiREST passes
+    # this PEM-bundle path to `httpx.AsyncClient(verify=...)`, restricting
+    # the TLS trust chain to the CAs in this file (rather than the OS
+    # trust store). Defaults to None (no pinning, current behavior).
+    # Populate via: `openssl s_client -connect api.elections.kalshi.com:443
+    # -showcerts` → save the chain as a PEM bundle → set
+    # `PHANTOM_KALSHI_TLS_CA_BUNDLE=<path>` in .env.
+    kalshi_tls_ca_bundle: Path | None = None
+
     anthropic_api_key: SecretStr | None = None
 
     log_level: str = "INFO"
