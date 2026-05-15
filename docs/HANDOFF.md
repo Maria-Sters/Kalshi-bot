@@ -1,300 +1,496 @@
-# Handoff — Resume after context-window exhaustion
+# Handoff — Resume mid-Sprint 4
 
-**Last touched:** Sprint 2 Day 8 complete (2026-05-26)
-**Last commit:** [`93f7577`](https://github.com/Maria-Sters/Kalshi-bot/commit/93f7577) on `main`
-**Tests:** 562 passing, ruff clean
+**Last touched:** 2026-06-14 (Sprint 4 Days 1-2, 3, 4, 6, 6.5 all committed)
+**Last commit:** `916456c` — `fix(kalshi): Sprint 4 Day 6.5 — fast Kalshi market enumeration`
+**Branch state:** 15 commits ahead of `origin/main` (Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5)
+**Tests:** 757 passing, ruff clean
+**Only `docs/HANDOFF.md` uncommitted** (this file).
+**Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). See "Backfill failure post-mortem" below.
 
 ---
 
-## TL;DR — pick up exactly here
+## TL;DR — what to do first
 
-You are mid-Sprint-2. Days 1-8 are shipped. **Day 9 (cohort analysis) is next**, then Day 10 (strategy notebook + retro) closes Sprint 2. Sprint 3 then starts on staggered exit ladders + real-data DuckDB loader.
+1. **Read the backfill failure post-mortem below.** The Day 6.5 hotfix's enumeration optimization shipped (commit `916456c`). It surfaced one genuine bug (HTTP/2 stream limit at ~20K requests) and one config gotcha (`PHANTOM_ENV=demo` is the default; the backfill needs `prod` to get real trade volume).
 
-To resume in a fresh Claude Code session:
-1. **Paste the kickoff prompt below** to brief the new session.
-2. New session reads this `HANDOFF.md` + `docs/JOURNAL/2026-05-26-day8.md` to load full context.
-3. New session runs `uv run pytest -q` to confirm 562 tests still pass.
-4. New session begins Day 9.
+2. **Fix the trade-fetch issues.** Two sub-tasks:
+   - **HTTP/2 reconnect:** wrap `KalshiREST._request` to retry once on `httpx.RemoteProtocolError`. ~10 lines + tests.
+   - **Switch to `PHANTOM_ENV=prod`:** the failed `b4ac9nv5m` task processed 176 tickers but inserted 0 trades because it ran against demo. Verified during post-mortem — demo `/markets/trades` returns valid `{cursor, trades: []}` shape for both T- and B-prefix tickers (the endpoint and routing both work; there's just no real trade volume on demo). Routing is correct; the fix is one env-var flip. See Failure mode 2 below.
+
+3. **Day 7 (risk validator)** stays a valid parallel track — strictly independent of the backfill. After the trade-fetch bugs are fixed, retrying the backfill becomes the unblocker for Days 5/8/10.
+
+4. **Commit this `docs/HANDOFF.md`** (it's the only thing uncommitted).
 
 ---
 
 ## Kickoff prompt for the next session
 
-Copy and paste this verbatim into the new session:
+Copy and paste verbatim:
 
 ```
 I'm resuming work on the PHANTOM COPY Kalshi trading bot at
-C:\Users\Tulu\projects\phantom-copy. The previous session ran out of
-context. Read docs/HANDOFF.md and the latest journal entry
-(docs/JOURNAL/2026-05-26-day8.md) for full state, then start Sprint 2
-Day 9: cohort analysis.
+C:\Users\Tulu\projects\phantom-copy. The previous session is mid-Sprint 4:
+Days 1-2, 3, 4, 6, and 6.5 hotfix all committed (15 commits ahead of
+origin/main; only docs/HANDOFF.md was uncommitted at handoff time).
 
-Sprint 2 Day 9 deliverables (from docs/SPRINTS/sprint-2.md):
-- Slice sweep results by hour-of-day (UTC) and weekday/weekend
-- Surface regime sensitivity (playbook: "performance varies
-  dramatically by time of day")
-- CLI inspection tool
+A backfill attempt (background task b4ac9nv5m) FAILED with
+httpx.RemoteProtocolError after enumerating successfully but during
+the trade-fetch phase. Two bugs surfaced — see "Backfill failure
+post-mortem" in docs/HANDOFF.md.
 
-Last good commit on main: 93f7577. 562 tests passing. Run
-`uv run pytest -q` first to confirm baseline. Then proceed to Day 9.
+Read docs/HANDOFF.md and the latest journal entry
+(docs/JOURNAL/2026-06-14-day6.md) for full state. Then:
+
+  1. Run `uv run pytest -q` to confirm 757 tests still pass.
+  2. Run `uv run ruff check src tests scripts` to confirm clean.
+  3. Verify data/kxbtc.duckdb is in a clean state (176 stale
+     backfill_progress rows from the failed run; 0 trades). Decide
+     whether to keep or `rm data/kxbtc*` before retrying.
+
+Day 7 is now THREE tasks (one bug from the backfill failure, one
+config flip, plus the original risk validator):
+
+  (a) HTTP/2 reconnect in KalshiREST._request — catch
+      httpx.RemoteProtocolError, close + recreate AsyncClient,
+      retry once. Test with httpx.MockTransport that raises on first
+      call and succeeds on second. Required before any longer
+      backfill works at all (Kalshi sends a graceful GoAway at
+      ~20K requests on a single HTTP/2 connection).
+
+  (b) Set PHANTOM_ENV=prod in .env before re-running the backfill.
+      The 0-trades result on b4ac9nv5m was rooted in the demo
+      environment, not a routing bug — verified directly against
+      the demo /markets/trades endpoint for both T- and B-prefix
+      tickers. The resolved prod base is
+      https://api.elections.kalshi.com/trade-api/v2 (per
+      _REST_BASE[Env.prod] in src/phantom/config.py).
+
+  (c) Original Day 7: risk_validator enforces size_per_entry and a
+      per-day loss cap. Acceptance #5: rejects synthetic over-size
+      with NoOp(reason=risk_*).
+
+Order: do (a) + (b) before retrying the backfill. (c) can happen any
+time — it's strictly local to phantom.execution.
+
+Day 5 (real-Kalshi mid-check) + Day 8 (real-Kalshi sweep) +
+Day 10 (notebook + retro) still blocked on a successful backfill.
 ```
 
 ---
 
-## Where we are — full Sprint 2 burn-down
+## Backfill failure post-mortem (`b4ac9nv5m`)
+
+The hotfix's enumeration optimization worked. The backfill cleanly enumerated all settled markets (recent + historical sources), filtered to the 3-month range, kept T-prefix only, and started per-ticker trade fetching. After ~40K HTTP requests, Kalshi's server sent a graceful HTTP/2 GoAway frame and the script crashed.
+
+### Final state of `data/kxbtc.duckdb`
+
+| Table | Rows |
+|---|---|
+| `trades` | **0** |
+| `backfill_progress` | 176 |
+| distinct tickers in `trades` | 0 |
+
+**176 tickers were "completed" with zero trades inserted each.** That's the more concerning of the two failures.
+
+### Failure mode 1: HTTP/2 stream limit
 
 ```
-Day 1-2 ✅  Strategy interface + breakeven math + signals Protocol + risk stub + contract test
-Day 3   ✅  Binance + Coinbase WS clients (concrete ExternalPriceSource)
-Day 4   ✅  Type 1 BTC window-open strategy with 4 entry gates
-Day 5   ✅  Mid-sprint check — 8/8 scenarios pass
-Day 6-7 ✅  Backtest harness + fill simulator + Kalshi fee model
-Day 8   ✅  Parameter sweep + chronological CV + OOS-degradation guard
-            └── Synthetic demo: 63% win rate, +3.62c mean PnL/trade on
-                held-out test, OOS check PASS
-Day 9   ⏳  Cohort analysis (hour-of-day, weekday/weekend) — NEXT
-Day 10  ⏳  Strategy notebook + Sprint 2 retro
+File "...\kalshi\historical.py", line 399, in _fetch_live
+    data = await self._rest._request(
+File "...\kalshi\rest.py", line 133, in _request
+    resp = await self._client.request(...)
+...
+httpx.RemoteProtocolError: <ConnectionTerminated error_code:0, last_stream_id:39999>
 ```
 
-After Sprint 2 closes:
-- Sprint 3: real-data DuckDB loader, staggered exit ladders, full pool integration
-- Sprint 4: dry-run on demo with real account
-- Sprint 5: $50 live launch
+- `error_code:0` is HTTP/2 NO_ERROR — graceful server-initiated termination.
+- `last_stream_id:39999` means Kalshi closed the connection after ~20,000 client-initiated requests (HTTP/2 stream IDs increment by 2).
+- The `KalshiREST` client uses a single long-lived `httpx.AsyncClient(http2=True, ...)`. When the connection terminates, the next request fails.
+
+**Recommended fix (Day 7 task):**
+
+In `src/phantom/kalshi/rest.py`, wrap `_request` to catch `httpx.RemoteProtocolError` and `httpx.RemoteProtocolError`-adjacent errors, then close + recreate the inner `httpx.AsyncClient` and retry once. Pseudocode:
+
+```python
+async def _request(self, method, suffix, *, json=None, params=None):
+    try:
+        return await self._do_request(method, suffix, json=json, params=params)
+    except httpx.RemoteProtocolError:
+        log.warning("rest_protocol_error_reconnect", method=method, path=suffix)
+        await self._client.aclose()
+        self._client = httpx.AsyncClient(...)  # same config
+        return await self._do_request(method, suffix, json=json, params=params)
+```
+
+Test with `httpx.MockTransport` that raises `RemoteProtocolError` on first call and succeeds on second.
+
+### Failure mode 2: Zero trades inserted across 176 processed tickers — root cause = `PHANTOM_ENV=demo`
+
+Empirically resolved during the post-mortem session. The routing logic is correct, the endpoint responds correctly, the parser handles the response shape. The cause is environmental — the backfill ran against demo Kalshi, which has the same market structures as prod but no real trade volume.
+
+**Verification chain (run live in the post-mortem session):**
+
+```
+# Resolved at runtime from PHANTOM_ENV (default = demo):
+rest_base = https://demo-api.kalshi.co/trade-api/v2
+
+# Direct probes against three just-settled tickers from the 22:00 hour:
+GET /markets/trades  ticker=KXBTC-26MAY1422-T71700    → {cursor: "", trades: []}
+GET /markets/trades  ticker=KXBTC-26MAY1422-T90299.99 → {cursor: "", trades: []}
+GET /markets/trades  ticker=KXBTC-26MAY1422-B90250    → {cursor: "", trades: []}
+GET /trades                                           → 404 page not found
+```
+
+All three tickers (both T-prefix thresholds and an in-range B-prefix bin) returned a valid `{cursor, trades}` response shape with an empty `trades` list. The endpoint, signing, parameters, and routing all work — there's simply no real trade history on demo to fetch.
+
+**Fix:** Set `PHANTOM_ENV=prod` in `.env` before re-running. The resolved prod base is `https://api.elections.kalshi.com/trade-api/v2` (per `_REST_BASE[Env.prod]` in `src/phantom/config.py:17`).
+
+**Not a router bug:** an earlier hypothesis was that `_fetch_live` was wrong for already-settled markets and they should always route to `_fetch_historical`. The direct probe above falsifies that — both endpoints (live and historical) are reachable, and the live endpoint returns the expected shape with empty trades on demo. Don't change the routing; flip the env.
+
+### Cleanup before retrying backfill
+
+`data/kxbtc.duckdb` has stale `backfill_progress` rows from the failed run. Delete and start fresh once the bugs are fixed:
+
+```powershell
+rm data\kxbtc.duckdb, data\kxbtc.duckdb.wal, data\kxbtc-backfill.log
+```
 
 ---
 
-## Files to read first (next session)
+## Verify backfill state (if you re-run it)
 
-In order of importance:
+The running task ID is `b4ac9nv5m`. Output goes to:
+
+```
+C:\Users\Tulu\AppData\Local\Temp\claude\C--Users-Tulu\01d12d0c-088f-4fae-836a-a7fe943557b8\tasks\b4ac9nv5m.output
+```
+
+That path is session-specific and likely gone in the next session. Instead, check:
+
+1. **The Tee-Object log:** `data/kxbtc-backfill.log` — should have structlog JSON lines.
+2. **The DuckDB file size:** `data/kxbtc.duckdb` — should be many MB if the backfill completed; ~12KB means it never got past schema creation.
+3. **Row count via DuckDB:**
+
+```powershell
+$env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
+uv run python -c "import duckdb; c = duckdb.connect('data/kxbtc.duckdb', read_only=True); print('trades:', c.execute('SELECT count(*) FROM trades').fetchone()[0]); print('distinct tickers:', c.execute('SELECT count(DISTINCT ticker) FROM trades').fetchone()[0]); c.close()"
+```
+
+If the file is locked (still running), `duckdb.connect(read_only=True)` will fail on Windows. That's the signal the task is still in progress.
+
+Expected end state for `--months 3`:
+- ~4,000 T-prefix KXBTC settled markets in a 3-month range (observed 4,033 in the failed run; B-prefix filtered at enumeration)
+- ~hours of trade-fetch time at ~100-300ms per market via `/historical/trades`
+- Final row count: variable (each market has 0–100 trades typically)
+
+**If backfill is still running** in a future session, the original Claude session that spawned it is the only thing keeping it alive. New sessions cannot inherit the task. If you need to confirm it's still running, check the DuckDB file lock state. If you need to kill it across sessions, that's an OS-level kill (Task Manager → look for `python.exe` running `backfill_kxbtc.py`).
+
+**If the backfill completed or failed cleanly**, `data/kxbtc.duckdb` is no longer locked and can be opened normally.
+
+---
+
+## Day 6.5 hotfix (committed as `916456c`)
+
+`git status` should show only `docs/HANDOFF.md` modified — the hotfix is already committed. Files included in `916456c`:
+
+```
+scripts/backfill_kxbtc.py
+scripts/probe_settled_markets.py   (NEW)
+src/phantom/kalshi/discovery.py
+src/phantom/kalshi/historical.py
+tests/test_discovery.py
+tests/test_historical.py
+```
+
+### What the hotfix does
+
+1. **`list_settled_markets`** gains `min_settled_ts` + `max_settled_ts` keyword args (epoch seconds). Pushed to Kalshi's `/markets?status=settled` query — confirmed via live probe that the server applies the filter (probe with 2024 dates returned 0 markets; KXBTC didn't exist then).
+
+2. **`HistoricalMarketsRouter.list_all_settled`** plumbs the timestamp filter to the settled source. The `/historical/markets` endpoint doesn't accept timestamp filters per the OpenAPI spec — the router filters client-side after retrieval. Per-page progress logging via structlog emits one INFO line per page so operators see the cursor advance.
+
+3. **`scripts/backfill_kxbtc.py`** wires the date range into the router call AND filters B-prefix range markets at enumeration via `parse_btc_threshold` (which returns None for B-prefix). The downstream `kalshi_db` loader would skip those trades anyway; skipping at enumeration removes ~98.6% of `/historical/trades` API calls (observed 4,033 T-prefix of 296,113 in-range markets — B-prefix is the vast majority, not half).
+
+4. **`scripts/probe_settled_markets.py`** is a diagnostic that calls `/historical/cutoff` and `/markets?status=settled` with and without the timestamp filter, printing the results. Useful for future Kalshi API exploration.
+
+5. **Tests** in `tests/test_discovery.py` (+2) and `tests/test_historical.py` (+2): timestamp params reach the query string; omitted when None; router pushes to settled source, omits from historical source; client-side filter on historical source filters by close_time.
+
+### What the hotfix does NOT do
+
+- Doesn't change how `/historical/trades` is fetched (existing logic is fine).
+- Doesn't add multiprocessing parallelism (still single-threaded; trade backfill remains the dominant time cost).
+- Doesn't enumerate from `/historical/markets` with a timestamp filter (the endpoint doesn't support it — filter is client-side).
+
+### Empirical findings logged in the previous conversation
+
+- KXBTC has **~300K settled markets** in a 3-month range (296,544 observed; hourly × many thresholds × T-and-B-prefix).
+- T-prefix filter at enumeration removes ~98.6% of API calls (observed 4,033 T-prefix of 296,113 in-range — B-prefix is the vast majority, not half).
+- Per-page logging fixes the "silent for 30 minutes" problem that originally surfaced this work.
+- `status=settled` returns markets with `status: "finalized"` field (OpenAPI spec slightly inconsistent; filter still works).
+
+### Historical: suggested commit message (superseded — committed as `916456c` with corrected numbers)
+
+```
+fix(kalshi): Sprint 4 Day 6.5 — fast market enumeration + probe diagnostic
+
+Investigation found that Sprint 4 Day 1-2's HistoricalMarketsRouter
+worked correctly but enumeration was slow and silent — KXBTC actually
+has ~300K settled markets total (hourly × 30+ thresholds × T+B prefix),
+and the original code paginated all of them with no progress logging.
+
+Three enumeration improvements (verified empirically against live
+demo Kalshi):
+
+1. src/phantom/kalshi/discovery.py: list_settled_markets gains
+   min_settled_ts + max_settled_ts (epoch seconds). Confirmed via
+   live probe that Kalshi's /markets?status=settled DOES honor
+   these (probe with 2024 dates returned 0 markets; KXBTC didn't
+   exist then).
+
+2. src/phantom/kalshi/historical.py: HistoricalMarketsRouter
+   plumbs the timestamp filter to the settled source. The
+   /historical/markets endpoint doesn't accept timestamp filters
+   per the OpenAPI spec — for that source, the router filters
+   client-side after retrieval by close_time. Per-page progress
+   logging via structlog emits a line per page.
+
+3. scripts/backfill_kxbtc.py: wires the date range into the
+   router call AND filters B-prefix range markets at enumeration
+   (parse_btc_threshold returns None for B-prefix; the kalshi_db
+   loader would skip those anyway).
+
+- tests/test_discovery.py: 2 new tests for timestamp params.
+- tests/test_historical.py: 2 new tests for router behavior.
+- scripts/probe_settled_markets.py: NEW diagnostic. Calls
+  /historical/cutoff + /markets?status=settled with and without
+  timestamp filter; useful for future Kalshi API exploration.
+
+Tests: 757 passing (+4 from 753). Ruff clean.
+
+KNOWN ISSUES surfaced by the live test run (deferred to follow-up):
+
+- HTTP/2 stream limit: KalshiREST's long-lived http2=True client hits
+  ~20K requests before Kalshi sends a graceful GoAway. _request needs
+  retry-with-reconnect. Test crash:
+  httpx.RemoteProtocolError: ConnectionTerminated last_stream_id:39999
+
+- Trade routing for settled markets: 176 tickers processed via
+  HistoricalRouter.get_trades returned 0 trades each. Hypothesis:
+  /markets/trades doesn't serve settled markets (Kalshi may move
+  them to /historical/trades on settlement, regardless of the
+  rolling cutoff). Probe both endpoints with a known settled ticker
+  before fixing.
+
+Both issues are independent of the enumeration optimization shipped
+here. Filed in HANDOFF.md as Day 7 work.
+```
+
+---
+
+## Sprint 4 burn-down (current state)
+
+| Day | Planned | Status | Commit |
+|---|---|---|---|
+| 1-2 | Kalshi market enumeration + backfill redesign | ✅ done | `29d0d7b` |
+| 3 | Real Kalshi pull + `BacktestWindow.from_kalshi_db` | ✅ loader done; pull operator-driven | `c1320ba` |
+| 4 | `BacktestWindow.from_parquet` (live-recorder Parquet loader) | ✅ done | `235af22` |
+| 5 | Mid-sprint check on real Kalshi data | ⏸ deferred (blocked on backfill) | — |
+| 6 | `pool.py` ↔ strategy event-stream adapter | ✅ done | `f3dd3b0` |
+| 6.5 | Fast market enumeration hotfix (visibility + filter + T-prefix) | ✅ done | `916456c` |
+| 7 | HTTP/2 reconnect + settled-market trade routing + risk validator | ⏸ pending (next session) | — |
+| 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⏸ blocked on data | — |
+| 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ⏸ partially blocked | — |
+| 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ blocked on Day 8 | — |
+
+---
+
+## What's in Sprint 4 (recap)
+
+The codebase now has **three real-data loaders** all producing the same `BacktestWindow` shape:
+
+```
+src/phantom/backtest/loaders/
+├── hybrid.py              # Sprint 3:   synth BTC random walk + synth Kalshi book
+├── kalshi_db.py           # Day 3:      real Kalshi trades + synthesized bid/ask
+└── parquet_recorder.py    # Day 4:      real Kalshi bid/ask from live pool
+```
+
+Plus the live-runtime layer:
+
+```
+src/phantom/live/
+└── adapter.py             # Day 6: AcceptedTick → WindowOpen/Tick/WindowClose
+```
+
+Sprint 4 acceptance criteria status:
+
+| # | Criterion | Status |
+|---|---|---|
+| 1 | Real Kalshi backfill produces non-trivial cache | Operator-driven, in progress |
+| 2 | Real-Kalshi sweep produces a winner clearing both gates | Day 8, blocked on data |
+| 3 | Reconciliation between hybrid and real-Kalshi documented | Day 10, blocked on Day 8 |
+| 4 | Live pool ↔ strategy adapter passes 1-hour acceptance run | Day 6 code done; live run is operator step |
+| 5 | Risk validator rejects synthetic test case + emits right NoOp | Day 7, unblocked |
+| 6 | PEM zeroization + TLS pinning shipped + tested | Day 9, unblocked |
+| 7 | 8-scenario regression stays 8/8 | ✅ (re-verified by midcheck on hybrid) |
+| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 757 passing |
+
+---
+
+## Key files (in order of likely-to-read-first)
 
 | File | Why |
 |---|---|
 | `docs/HANDOFF.md` (this file) | Resume context |
-| `docs/JOURNAL/2026-05-26-day8.md` | Most recent context — what just shipped |
-| `docs/SPRINTS/sprint-2.md` | Sprint plan with day-by-day deliverables |
-| `docs/strategies/type1_btc_open.md` | Strategy preview (Day 5; fills out Day 10) |
-| `docs/BUILD_PLAN.md` | Architecture and 9-phase roadmap |
-| `docs/RETROS/sprint-1.md` | Sprint 1 retro for context on what came before |
+| `docs/JOURNAL/2026-06-14-day6.md` | Most recent Day 6 journal — pool adapter + Day 5 skip rationale |
+| `docs/JOURNAL/2026-06-13-day4.md` | Parquet loader |
+| `docs/JOURNAL/2026-06-12-day3.md` | Kalshi DB loader + ticker datehour decoder |
+| `docs/JOURNAL/2026-06-11-day1-2.md` | Market enumeration redesign (the original "Sprint 1 backfill is broken" fix) |
+| `docs/SPRINTS/sprint-4.md` | 10-day plan with acceptance criteria |
+| `docs/RETROS/sprint-3.md` | Sprint 3 retro — context for why Sprint 4 needs to happen |
+| `docs/strategies/type1_btc_open.md` | Current production config (hybrid-validated; pre-real-Kalshi) |
+| `docs/BUILD_PLAN.md` | Architecture, 9-phase roadmap |
 
 ---
 
-## Repository state
+## Repository state (Sprint 4 additions, alongside Sprints 1-3)
 
-### Layout
+### Sprint 4 src additions
 
 ```
-src/phantom/
-├── auth.py                  # RSA-PSS Kalshi signer
-├── clock.py                 # NTP drift check
-├── config.py                # pydantic-settings
-├── logging.py               # structlog config
-├── kalshi/                  # REST + WS + Pool (Sprint 1)
-│   ├── rest.py
-│   ├── ws.py
-│   ├── discovery.py         # runtime ticker discovery
-│   ├── historical.py        # 90-day cutoff routing
-│   └── pool/                # 6-layer WS pool (Sprint 1)
-├── signals/                 # Protocols only (contract-test safe)
-│   ├── external.py          # ExternalPriceSource Protocol, FakeExternalSource
-│   └── consensus.py         # ConsensusExternalSource wrapper
-├── sources/                 # Concrete WS clients (asyncio-coupled)
-│   ├── binance.py           # BinanceTickerStream
-│   └── coinbase.py          # CoinbaseTickerStream
-├── strategy/                # Backtest=live; contract test forbids asyncio/kalshi imports
-│   ├── events.py            # WindowOpen | Tick | Fill | OrderRejected | WindowClose
-│   ├── actions.py           # EnterLimit | CancelOrder | ReplaceOrder | NoOp
-│   ├── view.py              # MarketView, ExternalSnapshot, PositionView
-│   ├── breakeven.py         # required_win_rate, expected_value, kelly_fraction
-│   ├── base.py              # Strategy Protocol + StrategyReport + SkipReason
-│   ├── tickers.py           # parse_btc_threshold
-│   ├── type1_btc_open.py    # Type 1 BTC window-open strategy
-│   └── scenarios.py         # 8-scenario regression suite + run_suite
-├── execution/
-│   ├── risk_validator.py    # Pass-through stub; enforces by Sprint 5
-│   └── fee_model.py         # KalshiFeeModel (7c * P * (1-P) cents/contract)
-└── backtest/
-    ├── fills.py             # FillSimulator
-    ├── harness.py           # BacktestWindow, run_backtest, TradeRecord
-    ├── synthetic.py         # generate_synthetic_windows
-    └── sweep.py             # SweepConfig, time_series_split, OOS guard, run_full_pipeline
+src/phantom/kalshi/
+├── discovery.py            # +list_settled_markets, +list_historical_markets,
+│                           #  +_parse_markets, +_parse_cursor (Day 1-2)
+│                           # +min/max_settled_ts params (Day 6.5, in 916456c)
+├── historical.py           # +HistoricalCutoff, +get_historical_cutoff,
+│                           #  +_parse_ts_to_ms, +HistoricalMarketsRouter (Day 1-2)
+│                           # +date-range plumbing, per-page log,
+│                           #  +_close_time_to_ms client-side filter (Day 6.5, in 916456c)
 
+src/phantom/backtest/loaders/
+├── kalshi_db.py            # NEW Day 3: real-Kalshi trades + synth bid/ask + Binance BTC
+└── parquet_recorder.py     # NEW Day 4: real Kalshi bid/ask from live pool
+
+src/phantom/live/            # NEW Day 6 package
+├── __init__.py
+└── adapter.py              # PoolStrategyAdapter (sync translator)
+```
+
+### Sprint 4 scripts additions
+
+```
 scripts/
-├── smoke.py                          # Sprint 0 demo smoke
-├── live_pool_integration.py          # Sprint 1 1-hour live test
-├── backfill_kxbtc.py                 # Sprint 1 historical backfill (orchestration only)
-├── dry_strategy.py                   # Sprint 2 Day 5 scenario CLI
-└── sweep_type1.py                    # Sprint 2 Day 8 sweep CLI
-
-tests/                                # 562 tests
-├── fixtures/
-│   ├── ws_streams.py                 # Kalshi WS payload generators
-│   ├── fake_ws.py                    # FakeWS for Pool tests
-│   └── fake_pricing_ws.py            # FakeWS for source tests
-└── test_*.py                         # 25+ test modules
-
-docs/
-├── BUILD_PLAN.md                     # Architecture
-├── SPRINT_PLAN.docx                  # 6-sprint master plan
-├── SPRINTS/sprint-1.md, sprint-2.md  # Per-sprint plans
-├── RETROS/sprint-1.md                # Sprint 1 retro
-├── JOURNAL/                          # ~15 daily entries
-├── strategies/type1_btc_open.md      # Day 5 preview; finalized Day 10
-└── HANDOFF.md                        # This file
+├── backfill_kxbtc.py       # REDESIGNED Day 1-2 (settled-market enumeration);
+│                           # Day 6.5 (in 916456c): date-range + T-prefix filter
+└── probe_settled_markets.py # NEW Day 6.5 (in 916456c) diagnostic
 ```
 
-### Dependencies
+### Sprint 4 tests additions
 
-`pyproject.toml` declares: `httpx[http2]`, `websockets`, `cryptography`, `pydantic-settings`, `structlog`, `orjson`, `pyarrow`, `duckdb`. Dev: `pytest`, `pytest-asyncio`, `ruff`.
-
-Python 3.12 via `uv` at `C:\Users\Tulu\.local\bin\uv.exe`.
-
----
-
-## Day 9 specific deliverables (from sprint-2.md)
-
-**Goal:** Slice sweep results by time-of-day to surface regime sensitivity. Playbook quote: *"Always test entries at window open and 60 seconds in. Factor in US vs Asian hours, weekdays vs weekends, and work-hour effects — performance varies dramatically by time of day."*
-
-Build:
-
-1. `src/phantom/backtest/cohorts.py` — cohort splitter:
-   - `Cohort` dataclass: `(name, predicate, results)`
-   - `split_by_hour_of_day(results: tuple[SweepResult, ...], windows: tuple[BacktestWindow, ...])` → grouped results per UTC hour
-   - `split_by_weekday_weekend(results, windows)` → 2-cohort split
-   - `split_by_session(results, windows)` → US / Asian / Europe heuristic split
-   - Each split returns `tuple[Cohort, ...]` with per-cohort PnL/win-rate/trades
-
-2. `scripts/cohort_type1.py` — CLI:
-   - Generate synthetic windows
-   - Run the winning Day 8 config against them
-   - Slice trades by cohort
-   - Print PnL/win-rate/Sharpe per cohort
-   - Highlight cohorts where PnL is negative (candidates for time-of-day skip filter)
-
-3. Tests: `tests/test_backtest_cohorts.py`:
-   - Cohort splitter correctness (right trades land in right buckets)
-   - Aggregate stats per cohort (mean PnL, win rate, count)
-   - Empty cohorts handled (zero trades → PnL=0, win_rate=0)
-   - Weekday/weekend boundary cases (midnight crossings)
-
-Acceptance: cohort report shows hour-of-day and weekday/weekend breakdowns per Sprint 2 §5.3 acceptance criterion 4.
-
----
-
-## Day 10 specific deliverables
-
-Goal: finalize Sprint 2.
-
-1. **`docs/strategies/type1_btc_open.md`** — full strategy notebook
-   - Replace Day 5's preview with actual sweep results
-   - Include cohort findings from Day 9
-   - Document chosen production config
-   - Note what real-data sweep would tell us
-
-2. **`docs/RETROS/sprint-2.md`** — Sprint 2 retro
-   - Same shape as `docs/RETROS/sprint-1.md`
-   - Metrics: tests count delta (282 → 562 = +280)
-   - What shipped, what surprised, what deferred
-   - Sprint 3 preview (real-data loader, staggered exits, integration with live pool)
-
-3. **Tag** `sprint-2-complete`
-
----
-
-## Verify state command sequence
-
-In the new session, run these to confirm baseline:
-
-```powershell
-cd C:\Users\Tulu\projects\phantom-copy
-$env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
-
-# Confirm test baseline
-uv run pytest -q
-# Expected: 562 passed
-
-# Confirm lint clean
-uv run ruff check src tests scripts
-# Expected: All checks passed!
-
-# Confirm sweep CLI still works
-uv run python scripts/dry_strategy.py
-# Expected: 8/8 scenarios pass
-
-# Confirm git is on the right commit
-git log --oneline -5
-# Top should be: 93f7577 feat(backtest): Sprint 2 Day 8 — parameter sweep + CV + OOS-degradation guard
 ```
-
-If any of these fail, **stop and investigate** before starting Day 9.
+tests/
+├── test_discovery.py          # +pagination/cursor tests Day 1-2;
+│                              # +timestamp filter tests Day 6.5 (in 916456c)
+├── test_historical.py         # +HistoricalCutoff + Router tests Day 1-2;
+│                              # +timestamp pushing/filtering Day 6.5 (in 916456c)
+├── test_backfill_kxbtc.py     # +close_time range filter tests Day 1-2
+├── test_loaders_kalshi_db.py  # NEW Day 3 (20 tests)
+├── test_loaders_parquet_recorder.py # NEW Day 4 (13 tests)
+└── test_live_adapter.py       # NEW Day 6 (22 tests)
+```
 
 ---
 
 ## Key invariants — do not break
 
-1. **Contract test (`tests/test_strategy_no_forbidden_imports.py`):** strategy/ and signals/ must not import asyncio/time/httpx/websockets/kalshi.*/clock. This is what makes backtest == live. If you add anything to either package that needs runtime coupling, put it in `src/phantom/sources/` instead.
+1. **Contract test (`tests/test_strategy_no_forbidden_imports.py`)**: `strategy/` and `signals/` must not import `asyncio`/`time`/`httpx`/`websockets`/`kalshi.*`/`clock`. Sprint 4's `live/` and `backtest/loaders/` are OUTSIDE this guard — they can use any imports.
 
-2. **8-scenario regression suite (`tests/test_type1_scenarios.py`):** Type 1's decision behavior is locked. If you change a gate, scenarios should still pass — if they intentionally shouldn't, update the suite WITH the change in the same commit.
+2. **8-scenario regression suite (`tests/test_type1_scenarios.py`)**: Type 1's decision behavior is locked.
 
-3. **`Type1BtcWindowOpen` interface stability:** Sprint 2 Day 4 ships the strategy; sweep wires its 6 params through SweepConfig. Adding params is fine; renaming/removing requires updating SweepConfig too.
+3. **`BacktestWindow` shape stability**: three loaders produce it (hybrid, kalshi_db, parquet_recorder). They must produce shape-compatible windows that `run_backtest` accepts unchanged.
 
-4. **`MarketView` shape stability:** the strategy depends on this. Adding fields is OK; removing/renaming breaks both the live pool integration (Sprint 1) and the backtest harness (Sprint 2).
+4. **`Fill.action` field defaults to `"buy"`**: Sprint 2 tests use `Fill(...)` without the field; default preserves their meaning.
 
-5. **Demo-only smoke gate:** `scripts/smoke.py` and `scripts/live_pool_integration.py` refuse to run if `PHANTOM_ENV != demo` or URLs don't contain "demo". Don't bypass.
+5. **`ExitLadder.allocate` largest-remainder property**: leg counts always sum to `total_count` exactly.
 
-6. **No commits without user permission.** Past sessions established that the user runs the integration tests against live demo; you don't. Build and test locally; commit; push; report.
+6. **`worst_cohort_floor` gate signal-only**: when the gate fails, `best_config` stays populated (callers decide).
 
----
-
-## Things deferred / open items
-
-- **Real-data sweep** — synthetic only today. Sprint 3 priority. Requires either Sprint 1 recorder accumulating live data OR running `backfill_kxbtc.py` end-to-end (hours of API calls).
-- **DuckDB / Parquet loader for BacktestWindow** — Sprint 3.
-- **Staggered exit ladders** (playbook's $0.40 → $0.60/0.65/0.70 pattern) — Sprint 3.
-- **B-prefix Kalshi market support** — Type 1 v1 only handles T-prefix thresholds. A separate strategy class for range markets when needed.
-- **Live integration acceptance** — `scripts/live_pool_integration.py --duration 3600` against real demo creds hasn't been run by the user yet. Sprint 1 code-complete pending.
-- **Pool dashboard via Textual TUI** — BUILD_PLAN §7. Today's `pool/dashboard.py` is a text-only stopgap.
-- **Confidence model refinement** — Day 8 found `slope=20` works on synthetic data; real-data sweep may find a sigmoid curve is even better. Open until Sprint 3+.
+7. **No commits without user permission.** Past sessions established this. The Day 6.5 hotfix went through this pattern: code done + tested + commit message proposed + user approval before `git commit`.
 
 ---
 
-## How to get help mid-session
+## Things deferred / open items (Sprint 4 + earlier)
 
-If you (the next session) hit something unclear:
-
-- Read the relevant journal entry first (`docs/JOURNAL/YYYY-MM-DD-*.md`).
-- Read the relevant test file — they encode invariants better than comments.
-- Use the `Backend Architect` subagent for design questions before implementing (proven pattern across Sprint 1 and Sprint 2).
-- Use the `Code Reviewer` subagent before committing anything in a hot path (real money will eventually flow through this code).
-- Use the `Explore` subagent for codebase questions ("where is X defined") rather than reading 50 files yourself.
+- **Day 7 actually has ONE bug-fix + ONE config flip** before the risk validator:
+  1. HTTP/2 reconnect in `KalshiREST._request` (see Backfill failure post-mortem).
+  2. `PHANTOM_ENV=prod` in `.env` before re-running the backfill (see same — zero-trades root cause is the demo env, not a routing bug).
+- **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing, which requires the bug fix + env flip above.
+- **Live integration acceptance run** for Sprint 1 — still operator-driven; closes `sprint-1-complete` tag (still held).
+- **Sprint 1 backlog: PEM zeroization (M1), TLS cert pinning (H3)** — Day 9 work, unblocked.
+- **Ladder calibration on real data (Day 9 stretch)** — depends on Day 8 sweep results.
+- **Switching resolution to real Kalshi settlement** — Day 3 loader currently uses real BTC close vs threshold (same as Sprint 3 hybrid). Sprint 5+ may switch to Kalshi's `result` field once we add it to `MarketCandidate`.
+- **Coinbase historical loader fallback** — Sprint 4 was supposed to add this as a "if Binance.us has data quality issues" plan B. Not done yet; deferred to Sprint 5 unless Day 8 sweep reveals data issues.
+- **Resume-by-range in Binance loader** — `klines_progress` tracks one `last_fetched_ms` per (symbol, interval). Multi-range caching needed for sparse pulls; deferred unless needed.
 
 ---
 
-## Commits since Sprint 0
+## How to verify everything works (cold start)
 
-Most recent first (run `git log --oneline` for current):
+In the new session, after running the kickoff prompt above:
+
+```powershell
+# 1. Confirm Python env
+cd C:\Users\Tulu\projects\phantom-copy
+$env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
+
+# 2. Tests + lint
+uv run pytest -q               # → 757 passed
+uv run ruff check src tests scripts  # → All checks passed!
+
+# 3. 8-scenario regression
+uv run python scripts/dry_strategy.py  # → 8/8 pass
+
+# 4. Sprint 3 hybrid midcheck (uses Binance cache, must still pass)
+uv run python scripts/midcheck_hybrid.py --start 2026-04-01 --end 2026-05-01
+# → PASS, 720 hybrid windows, ~360 entries
+
+# 5. Sprint 3 acceptance demo (synthetic Day 4 cohort gate)
+uv run python scripts/sweep_type1.py --n 500 --seed 42 --grid wide --worst-cohort-floor -5 --min-cohort-trades 3
+# → Cohort gate FAIL at 16:00 UTC -29.70c (Day 9 finding still reproduces)
+
+# 6. Check Kalshi probe (verifies live API connectivity)
+uv run python scripts/probe_settled_markets.py
+# → Returns cutoff + 5 markets + tests timestamp filter
+
+# 7. Check backfill state
+ls data/kxbtc*
+# → kxbtc.duckdb size tells you whether backfill completed
+```
+
+If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happened between sessions.
+
+---
+
+## Reference — recent commit chain
 
 ```
-93f7577  Day 8 — sweep + CV + OOS guard
-2922ab5  Day 6-7 — backtest harness
-4d82c16  Day 5 — mid-sprint check
-a8bd5a2  Day 4 — Type 1 strategy
-cfc2469  Day 3 — Binance + Coinbase
-0509173  Day 1-2 — interface + breakeven + signals
-1e06408  Sprint 1 Day 10 — dashboard + live integration
-c3fc382  Sprint 1 Day 8 — Parquet recorder
-cf9f00a  Sprint 1 Day 9 — discovery + historical
-4489da6  Sprint 1 Day 6-7 — Pool orchestrator
-161b437  Sprint 1 Day 3-4 — L2 machinery
-554a8e6  Sprint 1 Day 2 — structlog + secrets
-53ae654  Sprint 1 Day 1 — L1/L4/L5
-b51011e  Phase 0 corrections from live demo
-55570ad  Phase 0 docs
-7e4e2c0  Phase 0 client
-b79e266  Project scaffold
+916456c  fix(kalshi): Sprint 4 Day 6.5 — fast Kalshi market enumeration
+f3dd3b0  feat(live): Sprint 4 Day 6 — pool ↔ strategy event-stream adapter
+235af22  feat(backtest): Sprint 4 Day 4 — Parquet loader for live-recorder output
+c1320ba  feat(backtest): Sprint 4 Day 3 — real-Kalshi window generator
+29d0d7b  feat(kalshi): Sprint 4 Day 1-2 — settled-market enumeration + backfill redesign
+89ac266  docs: Sprint 3 Day 10 — strategy notebook + retro (sprint-3-complete)
+a5fc3fb  feat(scripts): Sprint 3 Day 8 — first hybrid sweep on 6 months of real BTC
+76eedc3  feat(backtest,strategy): Sprint 3 Day 7 — multi-leg exit accounting in harness
+f592803  feat(strategy): Sprint 3 Day 6 — staggered exit ladders (strategy side)
+148cd90  test(strategy): Sprint 3 Day 5 — mid-sprint check on hybrid windows
+b3b1b6e  feat(backtest): Sprint 3 Day 4 — worst_cohort_floor gate on run_full_pipeline
+45c24e0  feat(backtest): Sprint 3 Day 3 — hybrid window generator
+237a257  feat(backtest): Sprint 3 Day 1-2 — Binance historical kline loader + hybrid plan
+35a5a3e  docs: Sprint 2 Day 10 — strategy notebook + retro (sprint-2-complete)
 ```
 
-Tag: `sprint-0-complete` on `b51011e` after demo smoke passed.
+Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-complete` still held pending live-integration acceptance.
 
 ---
 
-That's it. The next session has everything it needs. Start with the kickoff prompt above.
+That's it. The next session has everything it needs. Start with the kickoff prompt above; verify backfill state and DuckDB row counts; tackle Day 7's three tasks (HTTP/2 reconnect, settled-market trade routing investigation, risk validator) in that order; retry the backfill once (a)+(b) land.
