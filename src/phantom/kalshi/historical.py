@@ -100,12 +100,26 @@ class HistoricalMarketsRouter:
         series_ticker: str,
         *,
         page_limit: int = 200,
+        min_settled_ts: int | None = None,
+        max_settled_ts: int | None = None,
     ) -> list[MarketCandidate]:
         """Return every settled market in `series_ticker`, recent + archived.
 
         Pagination terminates when the source returns `next_cursor=None`.
         Order is "recent first, then archived" within de-dup; callers that
         need chronological order should sort by `close_time` after.
+
+        Sprint 4 Day 6 hotfix: `min_settled_ts` / `max_settled_ts` (epoch
+        **seconds**) push date filtering to the `/markets?status=settled`
+        endpoint. With KXBTC's hourly cadence + multiple thresholds per
+        hour, the series accumulates ~300,000 settled markets — without
+        the timestamp filter, the recent-source pagination alone takes
+        15-30 minutes. `/historical/markets` doesn't support the timestamp
+        filter (per the OpenAPI spec for that endpoint); historical-source
+        results are filtered client-side after retrieval.
+
+        Per-page progress is logged so operators can see enumeration tick
+        instead of staring at a silent terminal.
         """
         seen: set[str] = set()
         out: list[MarketCandidate] = []
@@ -119,16 +133,30 @@ class HistoricalMarketsRouter:
                 series_ticker=series_ticker,
                 limit=page_limit,
                 cursor=cursor,
+                min_settled_ts=min_settled_ts,
+                max_settled_ts=max_settled_ts,
             )
             recent_pages += 1
             for c in page:
                 if c.ticker not in seen:
                     seen.add(c.ticker)
                     out.append(c)
+            log.info(
+                "historical_markets_page",
+                source="settled",
+                series=series_ticker,
+                page=recent_pages,
+                returned=len(page),
+                cumulative=len(out),
+                has_next=bool(cursor),
+            )
             if not cursor:
                 break
 
-        # 2. Archived markets (older than the cutoff).
+        # 2. Archived markets (older than the cutoff). The
+        # /historical/markets endpoint doesn't accept timestamp filters
+        # per the OpenAPI spec, so we paginate everything and filter the
+        # results client-side if a date range was given.
         cursor = None
         historical_pages = 0
         while True:
@@ -139,10 +167,36 @@ class HistoricalMarketsRouter:
                 cursor=cursor,
             )
             historical_pages += 1
+            kept = 0
             for c in page:
-                if c.ticker not in seen:
-                    seen.add(c.ticker)
-                    out.append(c)
+                if c.ticker in seen:
+                    continue
+                # Client-side date filter for the archived source.
+                if (
+                    min_settled_ts is not None
+                    or max_settled_ts is not None
+                ):
+                    close_ms = _close_time_to_ms(c.close_time)
+                    if close_ms is None:
+                        continue
+                    close_s = close_ms // 1000
+                    if min_settled_ts is not None and close_s < min_settled_ts:
+                        continue
+                    if max_settled_ts is not None and close_s > max_settled_ts:
+                        continue
+                seen.add(c.ticker)
+                out.append(c)
+                kept += 1
+            log.info(
+                "historical_markets_page",
+                source="historical",
+                series=series_ticker,
+                page=historical_pages,
+                returned=len(page),
+                kept=kept,
+                cumulative=len(out),
+                has_next=bool(cursor),
+            )
             if not cursor:
                 break
 
@@ -154,6 +208,18 @@ class HistoricalMarketsRouter:
             historical_pages=historical_pages,
         )
         return out
+
+
+def _close_time_to_ms(close_time: str) -> int | None:
+    """Parse a Kalshi `close_time` ISO-8601 string into epoch ms."""
+    if not close_time:
+        return None
+    s = close_time[:-1] + "+00:00" if close_time.endswith("Z") else close_time
+    try:
+        from datetime import datetime
+        return int(datetime.fromisoformat(s).timestamp() * 1000)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)

@@ -279,6 +279,49 @@ async def test_list_settled_markets_returns_next_cursor(signer: KalshiSigner) ->
     assert cursor == "page-2-cursor"
 
 
+async def test_list_settled_markets_passes_timestamp_filters(
+    signer: KalshiSigner,
+) -> None:
+    """Sprint 4 Day 6 hotfix: min_settled_ts + max_settled_ts pushed to API."""
+    seen_params: dict[str, str | None] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_params["min"] = request.url.params.get("min_settled_ts")
+        seen_params["max"] = request.url.params.get("max_settled_ts")
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_settled_markets(
+            rest, series_ticker="KXBTC",
+            min_settled_ts=1700000000,
+            max_settled_ts=1710000000,
+        )
+    assert seen_params["min"] == "1700000000"
+    assert seen_params["max"] == "1710000000"
+
+
+async def test_list_settled_markets_without_timestamp_filters_omits_params(
+    signer: KalshiSigner,
+) -> None:
+    """Don't send empty/None timestamps as query params."""
+    seen_keys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_keys.append(",".join(sorted(request.url.params.keys())))
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        await list_settled_markets(rest, series_ticker="KXBTC")
+    assert "min_settled_ts" not in seen_keys[0]
+    assert "max_settled_ts" not in seen_keys[0]
+
+
 # -------------------- Sprint 4: list_historical_markets --------------------
 
 async def test_list_historical_markets_targets_correct_path(signer: KalshiSigner) -> None:

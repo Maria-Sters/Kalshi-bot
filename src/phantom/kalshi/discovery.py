@@ -86,6 +86,8 @@ async def list_settled_markets(
     series_ticker: str,
     limit: int = 200,
     cursor: str | None = None,
+    min_settled_ts: int | None = None,
+    max_settled_ts: int | None = None,
 ) -> tuple[list[MarketCandidate], str | None]:
     """Return one page of settled markets in the series (within the rolling cutoff).
 
@@ -95,9 +97,15 @@ async def list_settled_markets(
     Older settled markets live on `/historical/markets`; see
     `list_historical_markets` for that path.
 
+    Sprint 4 Day 6 hotfix: `min_settled_ts` and `max_settled_ts` (epoch
+    **seconds**) push date filtering to the server. Per the OpenAPI spec,
+    these are valid only with `status=settled` — exactly our case. Without
+    them, the server returns all settled markets in close-time-descending
+    order and the client paginates through 50,000+ markets; with them, the
+    server returns only the requested window in one or a few pages.
+
     Returns `(candidates, next_cursor)`. `next_cursor` is `None` when the
-    last page has been returned. Callers paginate by passing the previous
-    `next_cursor` until it's `None`.
+    last page has been returned.
     """
     params: dict[str, str | int] = {
         "series_ticker": series_ticker,
@@ -106,6 +114,10 @@ async def list_settled_markets(
     }
     if cursor:
         params["cursor"] = cursor
+    if min_settled_ts is not None:
+        params["min_settled_ts"] = min_settled_ts
+    if max_settled_ts is not None:
+        params["max_settled_ts"] = max_settled_ts
     data = await rest._request("GET", "/markets", params=params)
     candidates = _parse_markets(data)
     next_cursor = _parse_cursor(data)

@@ -52,6 +52,7 @@ from phantom.kalshi.discovery import MarketCandidate
 from phantom.kalshi.historical import HistoricalMarketsRouter, HistoricalRouter, Trade
 from phantom.kalshi.rest import KalshiREST
 from phantom.logging import configure_logging, get_logger
+from phantom.strategy.tickers import parse_btc_threshold
 
 log = get_logger(__name__)
 
@@ -258,26 +259,40 @@ async def backfill_series(
     conn = open_duckdb(db_path)
     markets_router = HistoricalMarketsRouter(rest)
     trades_router = HistoricalRouter(rest)
+    # Push the date filter to Kalshi's /markets?status=settled endpoint
+    # (which accepts min_settled_ts/max_settled_ts in epoch seconds).
+    # Without this, the recent-source paginates ~300K markets in newest-
+    # first order before reaching the requested range — 15-30 min wait.
     all_candidates = await markets_router.list_all_settled(
         series_ticker, page_limit=200,
+        min_settled_ts=start_ms // 1000,
+        max_settled_ts=end_ms // 1000,
     )
     in_range = [c for c in all_candidates if _within_range(c, start_ms, end_ms)]
+    # KXBTC has the vast majority of its markets as B-prefix (range markets,
+    # ~99% — observed 4,033 T-prefix of 296,113 in-range markets). The Sprint 2+
+    # Type 1 strategy is T-prefix-only — the backtest loader filters B-prefix
+    # tickers out via `parse_btc_threshold` returning None. Skip them at the
+    # enumeration filter level so we don't waste API calls fetching trades
+    # we'll never use.
+    t_prefix = [c for c in in_range if parse_btc_threshold(c.ticker) is not None]
     log.info(
         "backfill_start",
         series=series_ticker,
         all_settled=len(all_candidates),
         in_range=len(in_range),
+        t_prefix=len(t_prefix),
         start_ms=start_ms, end_ms=end_ms,
     )
 
     total_inserted = 0
-    for cand in in_range:
+    for cand in t_prefix:
         n = await backfill_one_ticker(
             trades_router, conn, cand.ticker, start_ms, end_ms,
         )
         total_inserted += n
     conn.close()
-    log.info("backfill_done", inserted=total_inserted, markets=len(in_range))
+    log.info("backfill_done", inserted=total_inserted, markets=len(t_prefix))
     return total_inserted
 
 

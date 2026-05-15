@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -428,3 +429,82 @@ async def test_router_handles_empty_series(signer: KalshiSigner) -> None:
         router = HistoricalMarketsRouter(rest)
         out = await router.list_all_settled("KXBTC-NOSUCH")
     assert out == []
+
+
+# -------------------- Sprint 4 Day 6 hotfix: timestamp filter --------------------
+
+async def test_router_pushes_timestamp_filter_to_settled_source(
+    signer: KalshiSigner,
+) -> None:
+    """min/max_settled_ts must reach the /markets?status=settled query."""
+    seen_min: list[str | None] = []
+    seen_max: list[str | None] = []
+    responses = iter([
+        _markets_response([], ""),  # settled source (paginated through)
+        _markets_response([], ""),  # historical source
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_min.append(request.url.params.get("min_settled_ts"))
+        seen_max.append(request.url.params.get("max_settled_ts"))
+        return httpx.Response(200, json=next(responses))
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalMarketsRouter(rest)
+        await router.list_all_settled(
+            "KXBTC",
+            min_settled_ts=1700000000,
+            max_settled_ts=1710000000,
+        )
+    # First call (settled source) carries the timestamps; second
+    # (historical source) does NOT (the endpoint doesn't support them).
+    assert seen_min[0] == "1700000000"
+    assert seen_max[0] == "1710000000"
+    assert seen_min[1] is None
+    assert seen_max[1] is None
+
+
+async def test_router_filters_historical_source_client_side(
+    signer: KalshiSigner,
+) -> None:
+    """/historical/markets returns everything; client-side filter applies."""
+    # Settled source: empty (today's markets all outside the range).
+    # Historical source: 3 markets, only 1 within the range.
+    in_range = {
+        "ticker": "IN", "status": "settled",
+        "volume": 0, "open_interest": 0,
+        "close_time": "2025-12-15T00:00:00Z",  # in range
+    }
+    too_old = {
+        "ticker": "OLD", "status": "settled",
+        "volume": 0, "open_interest": 0,
+        "close_time": "2024-01-01T00:00:00Z",  # before min
+    }
+    too_new = {
+        "ticker": "NEW", "status": "settled",
+        "volume": 0, "open_interest": 0,
+        "close_time": "2027-01-01T00:00:00Z",  # after max
+    }
+    responses = iter([
+        _markets_response([], ""),  # settled source empty
+        _markets_response([in_range, too_old, too_new], ""),  # historical source
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses))
+
+    transport = httpx.MockTransport(handler)
+    # Range: Dec 1 2025 → Dec 31 2025 (only "IN" matches).
+    min_ts = int(datetime(2025, 12, 1, tzinfo=UTC).timestamp())
+    max_ts = int(datetime(2025, 12, 31, tzinfo=UTC).timestamp())
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalMarketsRouter(rest)
+        out = await router.list_all_settled(
+            "KXBTC", min_settled_ts=min_ts, max_settled_ts=max_ts,
+        )
+    assert [c.ticker for c in out] == ["IN"]
