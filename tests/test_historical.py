@@ -56,6 +56,30 @@ def _historical_trade(
     }
 
 
+def _current_kalshi_trade(
+    *, ticker: str = "M", yes_price_dollars: str = "0.4500",
+    no_price_dollars: str = "0.5500", count_fp: str = "52.00",
+    created_time: str = "2026-05-15T13:00:59.935573Z", side: str = "yes",
+) -> dict:
+    """Helper producing the current Kalshi `/markets/trades` response shape.
+
+    Field names and types match a real captured response from prod
+    (Sprint 4 Day 9+, 2026-05-15). Use this to regress against future
+    schema drift.
+    """
+    return {
+        "ticker": ticker,
+        "trade_id": "632aff65-94da-6657-fd1b-a9191ec771d9",
+        "created_time": created_time,
+        "yes_price_dollars": yes_price_dollars,
+        "no_price_dollars": no_price_dollars,
+        "count_fp": count_fp,
+        "taker_side": side,
+        "taker_book_side": "bid",
+        "taker_outcome_side": side,
+    }
+
+
 # -------------------- _parse_trade --------------------
 
 def test_parse_live_trade_shape() -> None:
@@ -110,6 +134,118 @@ def test_parse_trade_normalizes_unexpected_side_to_yes() -> None:
     t = _parse_trade(raw, "M")
     assert t is not None
     assert t.taker_side == "yes"
+
+
+# -------------------- Sprint 4 Day 9+: decimal-dollars schema --------------------
+
+def test_parse_current_kalshi_trade_shape_dollars_strings_to_cents() -> None:
+    """Headline regression: a real captured prod trade dict parses correctly.
+
+    Locks down the dollars-to-cents conversion ("0.4500" -> 45) and the
+    count_fp string-to-int conversion ("52.00" -> 52). If Kalshi rotates
+    the schema again, this test fails and we catch it before another
+    silent zero-trade backfill.
+    """
+    raw = _current_kalshi_trade(
+        ticker="KXMLBGAME-26MAY151910CINCLE-CIN",
+        yes_price_dollars="0.4500",
+        no_price_dollars="0.5500",
+        count_fp="52.00",
+        side="yes",
+    )
+    t = _parse_trade(raw, "FALLBACK")
+    assert t is not None
+    assert t.ticker == "KXMLBGAME-26MAY151910CINCLE-CIN"
+    assert t.price_cents == 45    # "0.4500" * 100 = 45
+    assert t.count == 52          # int(float("52.00")) = 52
+    assert t.taker_side == "yes"
+    # Timestamp: 2026-05-15T13:00:59.935573Z -> millisecond precision preserved.
+    assert t.ts_ms == 1778850059935
+
+
+def test_parse_current_schema_derives_price_from_no_price_dollars() -> None:
+    """When yes_price_dollars is absent, derive from no_price_dollars.
+
+    Sell-side trades (taker hit the no-side bid) can report only the
+    no_price_dollars field; parser must compute yes = 100 - no.
+    """
+    raw = {
+        "ticker": "M",
+        "no_price_dollars": "0.5500",
+        "count_fp": "1.00",
+        "created_time": "2026-05-15T13:00:00Z",
+        "taker_side": "yes",
+    }
+    t = _parse_trade(raw, "M")
+    assert t is not None
+    assert t.price_cents == 45    # 100 - round(0.55 * 100) = 100 - 55 = 45
+
+
+def test_parse_yes_price_dollars_takes_precedence_over_legacy_yes_price() -> None:
+    """Lookup order: new `_dollars` field beats legacy `yes_price` if both present.
+
+    Edge case for any payload that includes both shapes during a schema
+    transition window — the new field is authoritative.
+    """
+    raw = {
+        "ticker": "M",
+        "yes_price_dollars": "0.7000",  # new — should win
+        "yes_price": 30,                # legacy — should be ignored
+        "count_fp": "5.00",
+        "created_time": "2026-05-15T13:00:00Z",
+        "taker_side": "yes",
+    }
+    t = _parse_trade(raw, "M")
+    assert t is not None
+    assert t.price_cents == 70    # NOT 30
+
+
+def test_parse_count_fp_takes_precedence_over_legacy_count() -> None:
+    """Same precedence for count: count_fp beats legacy count."""
+    raw = {
+        "ticker": "M",
+        "yes_price_dollars": "0.5000",
+        "count_fp": "7.00",   # new — should win
+        "count": 999,         # legacy — should be ignored
+        "created_time": "2026-05-15T13:00:00Z",
+        "taker_side": "yes",
+    }
+    t = _parse_trade(raw, "M")
+    assert t is not None
+    assert t.count == 7    # NOT 999
+
+
+def test_parse_current_schema_falls_back_to_legacy_when_dollars_unparseable() -> None:
+    """If `yes_price_dollars` is present but malformed, fall through to legacy.
+
+    Defensive: a value like `"N/A"` or `""` shouldn't crash; the parser
+    should try the next field in the lookup chain.
+    """
+    raw = {
+        "ticker": "M",
+        "yes_price_dollars": "not-a-number",  # malformed — should fall through
+        "yes_price": 30,                       # legacy — should be used as fallback
+        "count_fp": "5.00",
+        "created_time": "2026-05-15T13:00:00Z",
+        "taker_side": "yes",
+    }
+    t = _parse_trade(raw, "M")
+    assert t is not None
+    assert t.price_cents == 30    # legacy fallback kicked in
+
+
+def test_parse_count_fp_with_decimal_value_truncates_to_int() -> None:
+    """Kalshi reports `count_fp` as a decimal string even for whole counts.
+
+    The "fp" suffix suggests floating-point — could in principle carry
+    fractional contracts. For now we truncate to int (matches Trade.count
+    being `int`). If Kalshi ever ships partial-contract trades, this test
+    will fail and force a schema decision.
+    """
+    raw = _current_kalshi_trade(count_fp="100.50")
+    t = _parse_trade(raw, "M")
+    assert t is not None
+    assert t.count == 100    # int(float("100.50")) = 100
 
 
 # -------------------- _dedupe_trades --------------------

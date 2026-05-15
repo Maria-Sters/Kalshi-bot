@@ -237,19 +237,116 @@ class Trade:
         return self.ts_ms / 1000.0
 
 
+def _price_cents_from(raw: dict[str, Any]) -> int | None:
+    """Extract YES-side price in integer cents from a trade dict.
+
+    Handles current and legacy Kalshi schemas in this lookup order:
+      1. `yes_price_dollars` (string, e.g. "0.4500") — current schema
+      2. `yes_price` (int cents) — legacy schema
+      3. `price` (int cents) — minimal fixture shape
+      4. derive from `no_price_dollars` (string) — current schema, sell-side
+      5. derive from `no_price` (int cents) — legacy schema, sell-side
+
+    Returns None if no field is present or all present fields fail to parse.
+    """
+    # Current schema: `yes_price_dollars` is a string like "0.4500".
+    yes_dollars = raw.get("yes_price_dollars")
+    if yes_dollars is not None:
+        try:
+            return round(float(yes_dollars) * 100)
+        except (TypeError, ValueError):
+            pass  # fall through
+
+    yes_cents = raw.get("yes_price")
+    if yes_cents is not None:
+        try:
+            return int(yes_cents)
+        except (TypeError, ValueError):
+            pass
+
+    price = raw.get("price")
+    if price is not None:
+        try:
+            return int(price)
+        except (TypeError, ValueError):
+            pass
+
+    no_dollars = raw.get("no_price_dollars")
+    if no_dollars is not None:
+        try:
+            return 100 - round(float(no_dollars) * 100)
+        except (TypeError, ValueError):
+            pass
+
+    no_cents = raw.get("no_price")
+    if no_cents is not None:
+        try:
+            return 100 - int(no_cents)
+        except (TypeError, ValueError):
+            pass
+
+    return None
+
+
+def _count_from(raw: dict[str, Any]) -> int | None:
+    """Extract contract count from a trade dict.
+
+    Current Kalshi schema uses `count_fp` as a decimal string (e.g. "52.00");
+    legacy schema used `count` as an integer. Returns None if absent or
+    unparseable.
+    """
+    count_fp = raw.get("count_fp")
+    if count_fp is not None:
+        try:
+            return int(float(count_fp))
+        except (TypeError, ValueError):
+            pass
+
+    count = raw.get("count")
+    if count is not None:
+        try:
+            return int(count)
+        except (TypeError, ValueError):
+            pass
+
+    return None
+
+
 def _parse_trade(raw: dict[str, Any], default_ticker: str) -> Trade | None:
     """Best-effort projection of a Kalshi trade dict into our Trade type.
 
-    Returns None if essential fields are missing. The live and historical
-    endpoints have slightly different shapes; we tolerate both:
+    Returns None if essential fields are missing.
 
-    Live shape (typical):
-        {"ticker": "...", "trade_id": "...", "yes_price": 50, "no_price": 50,
-         "count": 1, "created_time": "2026-05-14T17:00:00Z", "taker_side": "yes"}
+    **Schema rotation note (discovered Sprint 4 Day 9+, 2026-05-15):**
+    Kalshi's `/markets/trades` response shape changed at some point during
+    Sprint 1+ development. The original parser was written against an old
+    integer-cents shape; on prod today the response uses decimal-dollars
+    strings. Until this fix, every parsed trade returned None because the
+    expected fields (`yes_price`, `count`) weren't present — and the
+    backfill silently inserted zero rows despite the endpoint responding
+    correctly with real trade data.
 
-    Historical shape (some fields may be ms timestamps instead of ISO):
+    Current Kalshi shape (decimal-dollars strings, all observed fields):
+        {"ticker": "...", "trade_id": "...",
+         "yes_price_dollars": "0.4500",    ← string, dollars
+         "no_price_dollars": "0.5500",     ← string, dollars
+         "count_fp": "52.00",              ← string, decimal count
+         "created_time": "2026-05-15T13:00:59.935573Z",
+         "taker_side": "yes",
+         "taker_book_side": "bid",
+         "taker_outcome_side": "yes"}
+
+    Legacy shape (integer cents — kept supported so cached payloads and
+    existing fixture tests still parse):
+        {"ticker": "...", "yes_price": 45, "no_price": 55, "count": 52,
+         "created_time": "...", "taker_side": "yes"}
+
+    Minimal fixture shape (used in some unit tests):
         {"ticker": "...", "ts_ms": 1715702400000, "price": 50, "count": 1,
          "side": "yes"}
+
+    Field-by-field lookup order is documented on the helpers
+    `_price_cents_from` and `_count_from`.
     """
     ticker = str(raw.get("ticker") or default_ticker)
 
@@ -275,18 +372,11 @@ def _parse_trade(raw: dict[str, Any], default_ticker: str) -> Trade | None:
     if ts_ms is None:
         return None
 
-    # Price: yes_price preferred; fall back to price (historical) or no_price (sell side).
-    price = raw.get("yes_price")
-    if price is None:
-        price = raw.get("price")
-    if price is None:
-        no_price = raw.get("no_price")
-        if no_price is not None:
-            price = 100 - int(no_price)
+    price = _price_cents_from(raw)
     if price is None:
         return None
 
-    count = raw.get("count")
+    count = _count_from(raw)
     if count is None:
         return None
 
