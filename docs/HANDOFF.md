@@ -1,25 +1,22 @@
 # Handoff — Resume mid-Sprint 4
 
-**Last touched:** 2026-06-14 (Sprint 4 Days 1-2, 3, 4, 6, 6.5 all committed)
-**Last commit:** `916456c` — `fix(kalshi): Sprint 4 Day 6.5 — fast Kalshi market enumeration`
-**Branch state:** 15 commits ahead of `origin/main` (Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5)
-**Tests:** 757 passing, ruff clean
-**Only `docs/HANDOFF.md` uncommitted** (this file).
-**Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). See "Backfill failure post-mortem" below.
+**Last touched:** 2026-05-14 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired all committed)
+**Last commit:** `bf9e668` — `feat(backtest): Sprint 4 Day 7 (c+) — wire RiskValidator into backtest harness`
+**Branch state:** 19+ commits ahead of `origin/main` (this commit makes it 20; includes Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a/c/c-wired, and this doc commit)
+**Tests:** 778 passing, ruff clean
+**Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). HTTP/2 fix shipped in `c3e1501`; env flip is still operator-driven. See "Backfill failure post-mortem" below.
 
 ---
 
 ## TL;DR — what to do first
 
-1. **Read the backfill failure post-mortem below.** The Day 6.5 hotfix's enumeration optimization shipped (commit `916456c`). It surfaced one genuine bug (HTTP/2 stream limit at ~20K requests) and one config gotcha (`PHANTOM_ENV=demo` is the default; the backfill needs `prod` to get real trade volume).
+1. **Flip `PHANTOM_ENV=prod` in `.env` and re-run the backfill.** This is the only Day 7 task remaining. HTTP/2 reconnect shipped in `c3e1501`, so a long-running backfill can now survive past Kalshi's ~20K-request GoAway. The 0-trades result from `b4ac9nv5m` was rooted in the demo environment (verified: demo `/markets/trades` returns valid `{cursor, trades: []}` for both T- and B-prefix tickers — endpoint and routing both work; demo just has no real volume). Before re-running, clear the 176 stale `backfill_progress` rows (see "Cleanup before retrying backfill" below).
 
-2. **Fix the trade-fetch issues.** Two sub-tasks:
-   - **HTTP/2 reconnect:** wrap `KalshiREST._request` to retry once on `httpx.RemoteProtocolError`. ~10 lines + tests.
-   - **Switch to `PHANTOM_ENV=prod`:** the failed `b4ac9nv5m` task processed 176 tickers but inserted 0 trades because it ran against demo. Verified during post-mortem — demo `/markets/trades` returns valid `{cursor, trades: []}` shape for both T- and B-prefix tickers (the endpoint and routing both work; there's just no real trade volume on demo). Routing is correct; the fix is one env-var flip. See Failure mode 2 below.
+2. **Day 9 work is unblocked.** Sprint 1 backlog items still pending:
+   - **PEM zeroization (M1):** zero out private-key bytes in `KalshiSigner` after each sign so they don't linger in memory.
+   - **TLS cert pinning (H3):** pin Kalshi's cert thumbprint in `KalshiREST` so a MITM with a different chain fails handshake.
 
-3. **Day 7 (risk validator)** stays a valid parallel track — strictly independent of the backfill. After the trade-fetch bugs are fixed, retrying the backfill becomes the unblocker for Days 5/8/10.
-
-4. **Commit this `docs/HANDOFF.md`** (it's the only thing uncommitted).
+3. **Days 5/8/10 stay blocked** on a successful backfill landing real trade volume. After `(1)` above lands prod data, Day 8's real-Kalshi sweep becomes the next big work item.
 
 ---
 
@@ -29,48 +26,42 @@ Copy and paste verbatim:
 
 ```
 I'm resuming work on the PHANTOM COPY Kalshi trading bot at
-C:\Users\Tulu\projects\phantom-copy. The previous session is mid-Sprint 4:
-Days 1-2, 3, 4, 6, and 6.5 hotfix all committed (15 commits ahead of
-origin/main; only docs/HANDOFF.md was uncommitted at handoff time).
+C:\Users\Tulu\projects\phantom-copy. Sprint 4 Day 7 is done on the
+code side: Days 1-2, 3, 4, 6, 6.5, 7a (HTTP/2 reconnect), 7c (risk
+validator enforcement), and 7c-wired (validator threaded through
+run_backtest) are all committed. 20 commits ahead of origin/main,
+778 tests, ruff clean.
 
-A backfill attempt (background task b4ac9nv5m) FAILED with
-httpx.RemoteProtocolError after enumerating successfully but during
-the trade-fetch phase. Two bugs surfaced — see "Backfill failure
-post-mortem" in docs/HANDOFF.md.
+The 7b operator step (PHANTOM_ENV=demo→prod + backfill retry) is the
+only Day 7 item remaining. Then Day 9 (PEM zeroization + TLS pinning)
+is unblocked. Days 5/8/10 remain blocked on the backfill landing
+real trade volume.
 
 Read docs/HANDOFF.md and the latest journal entry
 (docs/JOURNAL/2026-06-14-day6.md) for full state. Then:
 
-  1. Run `uv run pytest -q` to confirm 757 tests still pass.
+  1. Run `uv run pytest -q` to confirm 778 tests still pass.
   2. Run `uv run ruff check src tests scripts` to confirm clean.
   3. Verify data/kxbtc.duckdb is in a clean state (176 stale
-     backfill_progress rows from the failed run; 0 trades). Decide
-     whether to keep or `rm data/kxbtc*` before retrying.
+     backfill_progress rows from the failed run; 0 trades) —
+     `rm data/kxbtc.duckdb data/kxbtc.duckdb.wal data/kxbtc-backfill.log`
+     before retrying so the new run doesn't skip those tickers as
+     "done".
+  4. Decide on the order:
+     - Option A: do 7b now (flip env, retry backfill) so Day 8 work
+       has data flowing while you do Day 9.
+     - Option B: do Day 9 (PEM zeroization + TLS pinning) first,
+       then 7b.
+     - Both are independent of each other.
 
-Day 7 is now THREE tasks (one bug from the backfill failure, one
-config flip, plus the original risk validator):
-
-  (a) HTTP/2 reconnect in KalshiREST._request — catch
-      httpx.RemoteProtocolError, close + recreate AsyncClient,
-      retry once. Test with httpx.MockTransport that raises on first
-      call and succeeds on second. Required before any longer
-      backfill works at all (Kalshi sends a graceful GoAway at
-      ~20K requests on a single HTTP/2 connection).
-
-  (b) Set PHANTOM_ENV=prod in .env before re-running the backfill.
-      The 0-trades result on b4ac9nv5m was rooted in the demo
-      environment, not a routing bug — verified directly against
-      the demo /markets/trades endpoint for both T- and B-prefix
-      tickers. The resolved prod base is
-      https://api.elections.kalshi.com/trade-api/v2 (per
-      _REST_BASE[Env.prod] in src/phantom/config.py).
-
-  (c) Original Day 7: risk_validator enforces size_per_entry and a
-      per-day loss cap. Acceptance #5: rejects synthetic over-size
-      with NoOp(reason=risk_*).
-
-Order: do (a) + (b) before retrying the backfill. (c) can happen any
-time — it's strictly local to phantom.execution.
+Day 9 details:
+  - PEM zeroization: KalshiSigner currently holds the PEM bytes for
+    the lifetime of the process; zero them after the per-request
+    signature is computed (or hold a cached signer + zero on close).
+    Test that the buffer is wiped on signer drop / aclose.
+  - TLS cert pinning: pin Kalshi's cert thumbprint in KalshiREST so
+    a MITM with a different chain fails handshake. Use httpx's
+    `verify=ssl.SSLContext` with pinned cert verification.
 
 Day 5 (real-Kalshi mid-check) + Day 8 (real-Kalshi sweep) +
 Day 10 (notebook + retro) still blocked on a successful backfill.
@@ -107,22 +98,21 @@ httpx.RemoteProtocolError: <ConnectionTerminated error_code:0, last_stream_id:39
 - `last_stream_id:39999` means Kalshi closed the connection after ~20,000 client-initiated requests (HTTP/2 stream IDs increment by 2).
 - The `KalshiREST` client uses a single long-lived `httpx.AsyncClient(http2=True, ...)`. When the connection terminates, the next request fails.
 
-**Recommended fix (Day 7 task):**
+**Fix shipped in `c3e1501`** — `feat(kalshi): Sprint 4 Day 7 (a) — HTTP/2 reconnect on RemoteProtocolError`.
 
-In `src/phantom/kalshi/rest.py`, wrap `_request` to catch `httpx.RemoteProtocolError` and `httpx.RemoteProtocolError`-adjacent errors, then close + recreate the inner `httpx.AsyncClient` and retry once. Pseudocode:
+`KalshiREST.__init__` now stashes its httpx kwargs in `self._client_kwargs` so the new `_reconnect_client()` method can rebuild the client with the same config. The `_request` flow is now:
 
 ```python
-async def _request(self, method, suffix, *, json=None, params=None):
-    try:
-        return await self._do_request(method, suffix, json=json, params=params)
-    except httpx.RemoteProtocolError:
-        log.warning("rest_protocol_error_reconnect", method=method, path=suffix)
-        await self._client.aclose()
-        self._client = httpx.AsyncClient(...)  # same config
-        return await self._do_request(method, suffix, json=json, params=params)
+try:
+    resp, signed_path = await self._do_request(...)
+except httpx.RemoteProtocolError as exc:
+    log.warning("rest_protocol_error_reconnect", ...)
+    await self._reconnect_client()
+    resp, signed_path = await self._do_request(...)  # one-shot retry
+    # any HTTPError on the retry propagates
 ```
 
-Test with `httpx.MockTransport` that raises `RemoteProtocolError` on first call and succeeds on second.
+Tested with `httpx.MockTransport` that raises `RemoteProtocolError` on first call and succeeds on second (also: both fail → propagates; `ConnectError` doesn't trigger retry; reconnect produces a new `_client` instance). The transport is preserved across reconnect so MockTransport-based tests work across the boundary.
 
 ### Failure mode 2: Zero trades inserted across 176 processed tickers — root cause = `PHANTOM_ENV=demo`
 
@@ -296,7 +286,7 @@ here. Filed in HANDOFF.md as Day 7 work.
 | 5 | Mid-sprint check on real Kalshi data | ⏸ deferred (blocked on backfill) | — |
 | 6 | `pool.py` ↔ strategy event-stream adapter | ✅ done | `f3dd3b0` |
 | 6.5 | Fast market enumeration hotfix (visibility + filter + T-prefix) | ✅ done | `916456c` |
-| 7 | HTTP/2 reconnect + settled-market trade routing + risk validator | ⏸ pending (next session) | — |
+| 7 | HTTP/2 reconnect + risk validator (enforcement + wiring) | ✅ (a)+(c)+(c+) done; (b) env flip operator-driven | `c3e1501`, `ac1395b`, `bf9e668` |
 | 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⏸ blocked on data | — |
 | 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ⏸ partially blocked | — |
 | 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ blocked on Day 8 | — |
@@ -329,10 +319,10 @@ Sprint 4 acceptance criteria status:
 | 2 | Real-Kalshi sweep produces a winner clearing both gates | Day 8, blocked on data |
 | 3 | Reconciliation between hybrid and real-Kalshi documented | Day 10, blocked on Day 8 |
 | 4 | Live pool ↔ strategy adapter passes 1-hour acceptance run | Day 6 code done; live run is operator step |
-| 5 | Risk validator rejects synthetic test case + emits right NoOp | Day 7, unblocked |
+| 5 | Risk validator rejects synthetic test case + emits right NoOp | ✅ done (`ac1395b` + `bf9e668`) |
 | 6 | PEM zeroization + TLS pinning shipped + tested | Day 9, unblocked |
 | 7 | 8-scenario regression stays 8/8 | ✅ (re-verified by midcheck on hybrid) |
-| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 757 passing |
+| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 778 passing |
 
 ---
 
@@ -420,10 +410,8 @@ tests/
 
 ## Things deferred / open items (Sprint 4 + earlier)
 
-- **Day 7 actually has ONE bug-fix + ONE config flip** before the risk validator:
-  1. HTTP/2 reconnect in `KalshiREST._request` (see Backfill failure post-mortem).
-  2. `PHANTOM_ENV=prod` in `.env` before re-running the backfill (see same — zero-trades root cause is the demo env, not a routing bug).
-- **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing, which requires the bug fix + env flip above.
+- **Day 7 is done except (b):** (a) HTTP/2 reconnect (`c3e1501`), (c) risk validator enforcement (`ac1395b`), and (c+) validator wired into `run_backtest` (`bf9e668`) all committed. (b) `PHANTOM_ENV=prod` in `.env` + backfill retry remains operator-driven (real-money implication).
+- **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing real trade data, which requires the (b) env flip above.
 - **Live integration acceptance run** for Sprint 1 — still operator-driven; closes `sprint-1-complete` tag (still held).
 - **Sprint 1 backlog: PEM zeroization (M1), TLS cert pinning (H3)** — Day 9 work, unblocked.
 - **Ladder calibration on real data (Day 9 stretch)** — depends on Day 8 sweep results.
@@ -443,7 +431,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 757 passed
+uv run pytest -q               # → 778 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -473,6 +461,10 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+bf9e668  feat(backtest): Sprint 4 Day 7 (c+) — wire RiskValidator into backtest harness
+ac1395b  feat(execution): Sprint 4 Day 7 (c) — risk_validator size + daily-loss enforcement
+c3e1501  feat(kalshi): Sprint 4 Day 7 (a) — HTTP/2 reconnect on RemoteProtocolError
+e4bc831  docs: handoff for Sprint 4 mid-stream resume
 916456c  fix(kalshi): Sprint 4 Day 6.5 — fast Kalshi market enumeration
 f3dd3b0  feat(live): Sprint 4 Day 6 — pool ↔ strategy event-stream adapter
 235af22  feat(backtest): Sprint 4 Day 4 — Parquet loader for live-recorder output
@@ -493,4 +485,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. Start with the kickoff prompt above; verify backfill state and DuckDB row counts; tackle Day 7's three tasks (HTTP/2 reconnect, settled-market trade routing investigation, risk validator) in that order; retry the backfill once (a)+(b) land.
+That's it. The next session has everything it needs. Start with the kickoff prompt above; clean the stale DuckDB state; flip `PHANTOM_ENV=prod` and retry the backfill (the HTTP/2 reconnect will keep it running past Kalshi's GoAway). While that runs, do Day 9 (PEM zeroization + TLS pinning). When the backfill lands, Day 8 (real-Kalshi sweep + reconciliation vs Sprint 3 hybrid) is the next big work item.
