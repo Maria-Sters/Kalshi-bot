@@ -40,6 +40,7 @@ from phantom.strategy.events import (
     WindowClose,
     WindowOpen,
 )
+from phantom.strategy.exits import ExitLadder
 from phantom.strategy.tickers import parse_btc_threshold
 from phantom.strategy.view import MarketView
 
@@ -89,6 +90,7 @@ class Type1BtcWindowOpen:
         target_exit_cents: int = 100,             # exit at full resolution
         confidence_cap: float = 0.95,
         confidence_slope: float = 10.0,
+        exit_ladder: ExitLadder | None = None,
     ) -> None:
         if not 1 <= max_entry_price_cents < 100:
             raise ValueError("max_entry_price_cents must be in 1..99")
@@ -106,6 +108,7 @@ class Type1BtcWindowOpen:
         self._target_exit = target_exit_cents
         self._confidence_cap = confidence_cap
         self._confidence_slope = confidence_slope
+        self._exit_ladder = exit_ladder
         self._position: _OpenPosition | None = None
         self._decisions = 0
         self._skips = 0
@@ -218,7 +221,13 @@ class Type1BtcWindowOpen:
     # ---- fill handling / exit planning ----
 
     def _on_fill(self, fill: Fill, view: MarketView) -> tuple[Action, ...]:
-        """When the entry fills, plan one exit limit at `target_exit_cents`."""
+        """When the entry fills, plan exit orders.
+
+        With `exit_ladder=None` (default), behaves as Sprint 2: one sell
+        at `target_exit_cents`. With a ladder set, emits one sell per
+        leg, apportioned via `ExitLadder.allocate`. Legs priced at 100c
+        are "hold to resolution" — no order placed.
+        """
         if self._position is not None:
             # Subsequent fills (partial-fill scenarios) — just update count.
             # Sprint 3 will refine this; for now keep simple bookkeeping.
@@ -231,7 +240,7 @@ class Type1BtcWindowOpen:
             )
             return ()
 
-        # First fill on this window — record state and plan one exit.
+        # First fill on this window — record state and plan exit(s).
         self._position = _OpenPosition(
             side=fill.side,
             entry_price_cents=fill.price_cents,
@@ -239,12 +248,19 @@ class Type1BtcWindowOpen:
             target_exit_cents=self._target_exit,
             exit_order_placed=False,
         )
+        if self._exit_ladder is not None:
+            return self._plan_ladder_exits(fill, view)
+        return self._plan_single_exit(fill, view)
+
+    def _plan_single_exit(self, fill: Fill, view: MarketView) -> tuple[Action, ...]:
+        """Sprint 2 single-exit path. Kept verbatim for backward compat."""
         # For YES side: sell YES at target. For NO side: sell NO at (100 - target).
         exit_price = self._target_exit if fill.side == "yes" else 100 - self._target_exit
         if not 1 <= exit_price <= 99:
             # Target=100 means hold to resolution — no exit order; runner resolves.
             return ()
         cid = self._mint_cid(view.market_ticker, "exit")
+        assert self._position is not None  # set by _on_fill
         self._position = _OpenPosition(
             side=self._position.side,
             entry_price_cents=self._position.entry_price_cents,
@@ -260,6 +276,45 @@ class Type1BtcWindowOpen:
             client_order_id=cid,
             action="sell",
         ),)
+
+    def _plan_ladder_exits(self, fill: Fill, view: MarketView) -> tuple[Action, ...]:
+        """Emit one EnterLimit(sell) per ladder leg with a tradeable price.
+
+        Legs priced at 100c are "hold to resolution" — they consume their
+        share of the position but don't emit an order. If every leg is at
+        100c, no orders are emitted (matches single-exit target=100 case).
+        """
+        assert self._exit_ladder is not None  # entered via _on_fill
+        leg_counts = self._exit_ladder.allocate(fill.count)
+        actions: list[Action] = []
+        any_placed = False
+        for leg, leg_count in zip(self._exit_ladder.legs, leg_counts, strict=True):
+            if leg_count == 0:
+                continue  # rounding eliminated this leg's share
+            # Same YES/NO mirroring as single-exit.
+            exit_price = leg.price_cents if fill.side == "yes" else 100 - leg.price_cents
+            if not 1 <= exit_price <= 99:
+                # 100c leg → hold-to-resolution for this share; no order.
+                continue
+            cid = self._mint_cid(view.market_ticker, "exit")
+            actions.append(EnterLimit(
+                market_ticker=view.market_ticker,
+                side=fill.side,
+                price_cents=exit_price,
+                count=leg_count,
+                client_order_id=cid,
+                action="sell",
+            ))
+            any_placed = True
+        assert self._position is not None  # set by _on_fill
+        self._position = _OpenPosition(
+            side=self._position.side,
+            entry_price_cents=self._position.entry_price_cents,
+            count=self._position.count,
+            target_exit_cents=self._position.target_exit_cents,
+            exit_order_placed=any_placed,
+        )
+        return tuple(actions)
 
     def _on_order_rejected(self, event: OrderRejected) -> tuple[Action, ...]:
         self._skips += 1

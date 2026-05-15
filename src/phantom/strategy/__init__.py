@@ -31,6 +31,7 @@ from phantom.strategy.events import (
     WindowClose,
     WindowOpen,
 )
+from phantom.strategy.exits import ExitLadder, ExitLeg, three_leg
 from phantom.strategy.scenarios import (
     ScenarioCase,
     ScenarioReport,
@@ -54,6 +55,8 @@ __all__ = [
     "CancelOrder",
     "EnterLimit",
     "Event",
+    "ExitLadder",
+    "ExitLeg",
     "ExternalSnapshot",
     "Fill",
     "MarketView",
@@ -78,4 +81,5 @@ __all__ = [
     "parse_btc_threshold",
     "required_win_rate",
     "run_suite",
+    "three_leg",
 ]

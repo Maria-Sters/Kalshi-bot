@@ -4,6 +4,8 @@ import pytest
 
 from phantom.strategy import (
     EnterLimit,
+    ExitLadder,
+    ExitLeg,
     ExternalSnapshot,
     Fill,
     MarketView,
@@ -14,6 +16,7 @@ from phantom.strategy import (
     Type1BtcWindowOpen,
     WindowClose,
     WindowOpen,
+    three_leg,
 )
 
 # A KXBTC ticker we'll re-use. Threshold $90,000 makes the margin math easy.
@@ -321,3 +324,135 @@ def test_type1_satisfies_strategy_protocol() -> None:
 
 def test_type1_name_attribute() -> None:
     assert Type1BtcWindowOpen.name == "type1_btc_window_open"
+
+
+# -------------------- Day 6: exit_ladder --------------------
+
+def _entry_fill(side="yes", count=10) -> Fill:
+    return Fill(
+        order_id="ord1", client_order_id="cid1", market_ticker=TICKER,
+        side=side, price_cents=40, count=count, ts=1.0,
+    )
+
+
+def test_exit_ladder_none_keeps_single_exit_behavior() -> None:
+    """Default exit_ladder=None must match Sprint 2 single-exit at target."""
+    strat = Type1BtcWindowOpen(target_exit_cents=75)  # no ladder
+    actions = strat.on_event(_entry_fill(side="yes", count=10), _view())
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.action == "sell"
+    assert a.side == "yes"
+    assert a.price_cents == 75
+    assert a.count == 10
+
+
+def test_three_leg_ladder_yes_emits_three_sells() -> None:
+    """30/30/40 ladder at 60/65/70 on a YES fill of 10 -> 3 sells at 60/65/70."""
+    ladder = three_leg((0.3, 0.3, 0.4), (60, 65, 70))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="yes", count=10), _view())
+    assert len(actions) == 3
+    enters = [a for a in actions if isinstance(a, EnterLimit)]
+    assert len(enters) == 3
+    assert [e.price_cents for e in enters] == [60, 65, 70]
+    assert [e.count for e in enters] == [3, 3, 4]
+    assert all(e.action == "sell" for e in enters)
+    assert all(e.side == "yes" for e in enters)
+
+
+def test_three_leg_ladder_no_mirrors_prices() -> None:
+    """NO-side ladder uses (100 - leg.price_cents) for each leg, same as single-exit."""
+    ladder = three_leg((0.3, 0.3, 0.4), (60, 65, 70))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="no", count=10), _view())
+    enters = [a for a in actions if isinstance(a, EnterLimit)]
+    assert len(enters) == 3
+    # 60c YES-target -> 40c on NO side, etc.
+    assert [e.price_cents for e in enters] == [40, 35, 30]
+    assert [e.count for e in enters] == [3, 3, 4]
+    assert all(e.side == "no" for e in enters)
+
+
+def test_ladder_with_hundred_leg_omits_that_legs_order() -> None:
+    """A leg at 100c is hold-to-resolution; no sell emitted, but its count is reserved."""
+    ladder = ExitLadder(legs=(
+        ExitLeg(fraction=0.5, price_cents=70),
+        ExitLeg(fraction=0.5, price_cents=100),  # hold to resolution
+    ))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="yes", count=10), _view())
+    enters = [a for a in actions if isinstance(a, EnterLimit)]
+    assert len(enters) == 1
+    assert enters[0].price_cents == 70
+    assert enters[0].count == 5  # 50% of 10 — the other half stays held
+
+
+def test_ladder_with_all_hundred_legs_emits_nothing() -> None:
+    """Pure hold-to-resolution ladder degenerates to no orders."""
+    ladder = ExitLadder(legs=(
+        ExitLeg(fraction=0.5, price_cents=100),
+        ExitLeg(fraction=0.5, price_cents=100),
+    ))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="yes", count=10), _view())
+    assert actions == ()
+    # Position should still be recorded so window-close knows we held.
+    assert strat.open_position is not None
+    assert strat.open_position.exit_order_placed is False
+
+
+def test_ladder_zero_count_leg_is_skipped() -> None:
+    """allocate may produce a 0-count leg for tiny fractions on small totals.
+
+    On a single contract with a 90/10 split, leg 0 gets 1 and leg 1 gets 0.
+    The strategy must not emit a count=0 EnterLimit.
+    """
+    ladder = ExitLadder(legs=(
+        ExitLeg(fraction=0.9, price_cents=60),
+        ExitLeg(fraction=0.1, price_cents=70),
+    ))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="yes", count=1), _view())
+    enters = [a for a in actions if isinstance(a, EnterLimit)]
+    assert len(enters) == 1
+    assert enters[0].count == 1
+    assert enters[0].price_cents == 60
+
+
+def test_ladder_legs_share_position_state_via_exit_order_placed() -> None:
+    """After emitting any ladder leg, exit_order_placed must be True."""
+    ladder = three_leg((0.3, 0.3, 0.4), (60, 65, 70))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    strat.on_event(_entry_fill(side="yes", count=10), _view())
+    assert strat.open_position is not None
+    assert strat.open_position.exit_order_placed is True
+
+
+def test_ladder_client_order_ids_are_unique_across_legs() -> None:
+    """Each leg's EnterLimit must have its own client_order_id."""
+    ladder = three_leg((0.3, 0.3, 0.4), (60, 65, 70))
+    strat = Type1BtcWindowOpen(exit_ladder=ladder)
+    actions = strat.on_event(_entry_fill(side="yes", count=10), _view())
+    enters = [a for a in actions if isinstance(a, EnterLimit)]
+    cids = [e.client_order_id for e in enters]
+    assert len(set(cids)) == 3, f"cids should be unique, got {cids}"
+    # Each cid starts with the strategy prefix and ends with the kind tag.
+    assert all(cid.startswith("t1-KXBTC-") for cid in cids)
+    assert all("-exit-" in cid for cid in cids)
+
+
+def test_ladder_sum_of_leg_counts_equals_fill_count() -> None:
+    """Conservation property: across odd fill sizes the ladder doesn't lose
+    or duplicate contracts."""
+    ladder = three_leg((0.3, 0.3, 0.4), (60, 65, 70))
+    for fill_count in (1, 2, 3, 7, 13, 17, 100):
+        strat = Type1BtcWindowOpen(exit_ladder=ladder)
+        actions = strat.on_event(_entry_fill(side="yes", count=fill_count), _view())
+        enters = [a for a in actions if isinstance(a, EnterLimit)]
+        # Counts on emitted orders should equal fill_count (no hold-to-resolution
+        # legs in this ladder, so every contract is accounted for in a sell).
+        assert sum(e.count for e in enters) == fill_count, (
+            f"fill_count={fill_count} legs={[(e.price_cents, e.count) for e in enters]}"
+        )
