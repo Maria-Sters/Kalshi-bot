@@ -7,12 +7,14 @@ at the trade-record level.
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime
 
 from phantom.backtest import (
     BacktestWindow,
     TickPoint,
     run_backtest,
 )
+from phantom.execution import RiskValidator
 from phantom.execution.fee_model import KalshiFeeModel
 from phantom.strategy import (
     ExitLadder,
@@ -562,3 +564,118 @@ def test_held_remainder_uses_only_entry_side_fee_not_exit_fee() -> None:
     fee_model = KalshiFeeModel()
     expected_fees = fee_model.per_contract_cents(51) * 10
     assert math.isclose(t.fees_cents, expected_fees, abs_tol=1e-9)
+
+
+# -------------------- Sprint 4 Day 7 (c+): risk validator wired into harness --------------------
+
+def test_validator_blocks_over_size_entry_no_trade_recorded() -> None:
+    """A tiny max_position_usd rejects the entry → NoOp emitted → no trade."""
+    win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="yes",
+    )
+    # Entry exposure = 51c * 1 contract = $0.51; cap at $0.50 → reject.
+    validator = RiskValidator(max_position_usd=0.50, max_daily_loss_usd=1000.0)
+    result = run_backtest(
+        [win], strategy_factory=Type1BtcWindowOpen,
+        risk_validator=validator,
+    )
+    assert result.decisions == 0       # entry was converted to NoOp
+    assert result.skips >= 1           # NoOp bumps the skip counter
+    assert result.trade_count == 0     # no fill -> no trade
+    assert result.fills == 0
+
+
+def test_validator_allows_entry_within_cap_runs_normally() -> None:
+    """Cap above the entry's exposure: validator is a no-op pass-through."""
+    win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="yes",
+    )
+    # Exposure $0.51 << $5.00 cap.
+    validator = RiskValidator(max_position_usd=5.0, max_daily_loss_usd=1000.0)
+    result = run_backtest(
+        [win], strategy_factory=Type1BtcWindowOpen,
+        risk_validator=validator,
+    )
+    # Identical to the no-validator path.
+    no_validator_result = run_backtest(
+        [win], strategy_factory=Type1BtcWindowOpen,
+    )
+    assert result.trade_count == no_validator_result.trade_count == 1
+    assert math.isclose(
+        result.total_pnl_cents, no_validator_result.total_pnl_cents, abs_tol=1e-9,
+    )
+
+
+def test_validator_daily_loss_state_persists_across_windows() -> None:
+    """A loss in window 1 should block the entry in window 2 if the cap is set tight.
+
+    Window 1 resolves "no" → loss ~52.75c (51c entry + ~1.75c fees).
+    Daily cap at $0.30 → exceeded → window 2's entry is blocked.
+    """
+    losing_win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="no",  # YES entry, NO resolution → loss
+    )
+    winning_win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="yes",
+    )
+    validator = RiskValidator(max_position_usd=1000.0, max_daily_loss_usd=0.30)
+    result = run_backtest(
+        [losing_win, winning_win],
+        strategy_factory=Type1BtcWindowOpen,
+        risk_validator=validator,
+    )
+    # Window 1 entered + lost; window 2 should have been blocked.
+    assert result.windows_replayed == 2
+    assert result.decisions == 1       # only window 1's entry got through
+    assert result.trade_count == 1     # only window 1 produced a trade
+    assert result.trades[0].outcome == "loss_at_close"
+
+
+def test_validator_state_resets_across_utc_midnight() -> None:
+    """A loss before midnight does NOT block entries after midnight (UTC rollover)."""
+    losing_win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="no",
+    )
+    winning_win = _window(
+        ticks=_flat_book_ticks(50, 51),
+        external_price=THRESHOLD * 1.05,
+        resolution="yes",
+    )
+
+    # Inject a clock that advances past UTC midnight between windows.
+    # The validator only reads the clock at validate/record/property access,
+    # so we just need it to return "day 1" until after window 1 finishes,
+    # then "day 2" before window 2's entry is validated.
+    t_day1 = datetime(2026, 5, 14, 12, 0, 0, tzinfo=UTC).timestamp()
+    t_day2 = datetime(2026, 5, 15, 12, 0, 0, tzinfo=UTC).timestamp()
+    call_count = [0]
+
+    def clock() -> float:
+        # Return day 1 for the first ~3 clock reads (init + window 1 validate +
+        # window 1 record_loss), then day 2 for everything after.
+        call_count[0] += 1
+        return t_day1 if call_count[0] <= 3 else t_day2
+
+    validator = RiskValidator(
+        max_position_usd=1000.0, max_daily_loss_usd=0.30, clock=clock,
+    )
+    result = run_backtest(
+        [losing_win, winning_win],
+        strategy_factory=Type1BtcWindowOpen,
+        risk_validator=validator,
+    )
+    # Both windows entered; window 2 not blocked by yesterday's loss.
+    assert result.decisions == 2
+    assert result.trade_count == 2
+    outcomes = {t.outcome for t in result.trades}
+    assert outcomes == {"loss_at_close", "win_at_close"}

@@ -31,6 +31,7 @@ from typing import Literal
 
 from phantom.backtest.fills import FillSimulator
 from phantom.execution.fee_model import DEFAULT_FEE_MODEL, KalshiFeeModel
+from phantom.execution.risk_validator import RiskValidator
 from phantom.strategy.actions import CancelOrder, EnterLimit, NoOp
 from phantom.strategy.base import Strategy
 from phantom.strategy.events import Fill, Tick, WindowClose, WindowOpen
@@ -152,6 +153,7 @@ def _replay_one_window(
     window: BacktestWindow,
     strategy: Strategy,
     fee_model: KalshiFeeModel,
+    risk_validator: RiskValidator | None = None,
 ) -> tuple[tuple[TradeRecord, ...], int, int, int]:
     """Replay one window. Returns (trades, decisions, skips, fills).
 
@@ -160,6 +162,13 @@ def _replay_one_window(
     (one per filled leg + one for any held-to-resolution remainder).
     Single-exit and held-to-resolution windows are the N=1 special
     cases.
+
+    If `risk_validator` is provided, every action emitted by the
+    strategy is routed through `validator.apply()` before processing.
+    Rejected `EnterLimit`s become `NoOp(reason="risk_...")` and count
+    as skips, not decisions. Realized PnL is fed back to the validator
+    at end-of-window so the daily-loss cap can fire on subsequent
+    windows.
     """
     sim = FillSimulator()
     entry: SimulatedFillRecord | None = None
@@ -168,7 +177,8 @@ def _replay_one_window(
 
     def _process_actions(actions: tuple, _ts: float) -> None:
         nonlocal decisions, skips
-        for a in actions:
+        for raw in actions:
+            a = risk_validator.apply(raw) if risk_validator is not None else raw
             if isinstance(a, EnterLimit):
                 decisions += 1
                 sim.submit(a)
@@ -317,6 +327,14 @@ def _replay_one_window(
             closed_at=window.window_close_at,
         ))
 
+    # Feed realized PnL to the validator at end-of-window. record_loss_cents
+    # takes positive=loss, negative=win; trade.pnl_cents is the opposite,
+    # so we negate. This updates the daily-loss state so the next window's
+    # entries see the running total (cap fires across window boundaries).
+    if risk_validator is not None:
+        for trade in trades:
+            risk_validator.record_loss_cents(round(-trade.pnl_cents))
+
     return tuple(trades), decisions, skips, fill_count
 
 
@@ -325,6 +343,7 @@ def run_backtest(
     strategy_factory: Callable[[], Strategy],
     *,
     fee_model: KalshiFeeModel | None = None,
+    risk_validator: RiskValidator | None = None,
 ) -> BacktestResult:
     """Replay each window through a fresh strategy; aggregate the results.
 
@@ -332,13 +351,18 @@ def run_backtest(
     multiple TradeRecords — one per filled leg plus one for any held
     remainder. Single-exit and held-to-resolution windows produce
     exactly one TradeRecord each, matching Sprint 2 behavior.
+
+    `risk_validator` is shared across all windows (one instance for the
+    whole backtest run) so its daily-loss state accumulates across the
+    sequence. Pass `None` (default) for the original Sprint 2 behavior
+    — every action passes through unchecked.
     """
     model = fee_model or DEFAULT_FEE_MODEL
     trades: list[TradeRecord] = []
     decisions = skips = fills = 0
     for window in windows:
         strat = strategy_factory()
-        window_trades, d, s, f = _replay_one_window(window, strat, model)
+        window_trades, d, s, f = _replay_one_window(window, strat, model, risk_validator)
         decisions += d
         skips += s
         fills += f
