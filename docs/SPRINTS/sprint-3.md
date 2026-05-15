@@ -91,6 +91,8 @@ scripts/
 
 **Day 9:** Hybrid cohort analysis. `scripts/cohort_type1.py --hybrid` runs the Day 8 winner against the full time series. Hour-of-day / session / weekday-weekend breakdowns. If real-BTC data shows the same regime fragility as synthetic, add a time-of-day skip filter to `Type1BtcWindowOpen`. Optional: refit confidence model (linear → sigmoid) if hybrid PnL distribution suggests a different curve.
 
+**[Day 9 skipped 2026-06-07]** Day 8's cohort gate already verified the headline finding — the worst UTC-hour cohort on real BTC is **+25.66c** (14:00 UTC, 95 trades, 85.3% win), and every cohort is positive. The Sprint 2 Day 9 regime fragility does not reproduce on real BTC. Building a separate hybrid cohort analysis script would have produced essentially the same gate-passes report against the same data. Time-of-day skip filter and confidence-model refit both move to Sprint 4 (after real-Kalshi reconciliation, which is the real calibration step). The cohort gate stays as the deployment-readiness check in `run_full_pipeline`.
+
 **Day 10:** Strategy notebook refresh — replace synthetic results with hybrid results, document the production config. Sprint 3 retro. Tag `sprint-3-complete`.
 
 ---
