@@ -20,11 +20,21 @@ from phantom.backtest.loaders.binance_historical import (
     read_klines,
     upsert_progress,
 )
+from phantom.backtest.loaders.hybrid import (
+    HybridConfig,
+    HybridDataset,
+    HybridWindowMeta,
+    generate_hybrid_windows,
+)
 
 __all__ = [
     "BinanceHistoricalClient",
+    "HybridConfig",
+    "HybridDataset",
+    "HybridWindowMeta",
     "KlineRecord",
     "fetch_range_to_cache",
+    "generate_hybrid_windows",
     "get_last_fetched_ms",
     "insert_klines",
     "iter_klines",

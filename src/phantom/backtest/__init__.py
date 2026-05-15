@@ -30,6 +30,12 @@ from phantom.backtest.harness import (
     TradeRecord,
     run_backtest,
 )
+from phantom.backtest.loaders import (
+    HybridConfig,
+    HybridDataset,
+    HybridWindowMeta,
+    generate_hybrid_windows,
+)
 from phantom.backtest.sweep import (
     CvSplit,
     OosCheck,
@@ -58,6 +64,9 @@ __all__ = [
     "CohortStats",
     "CvSplit",
     "FillSimulator",
+    "HybridConfig",
+    "HybridDataset",
+    "HybridWindowMeta",
     "OosCheck",
     "SimulatedFill",
     "SweepConfig",
@@ -70,6 +79,7 @@ __all__ = [
     "TradeRecord",
     "check_oos_degradation",
     "evaluate_config",
+    "generate_hybrid_windows",
     "generate_synthetic_windows",
     "negative_cohorts",
     "rank_by",
