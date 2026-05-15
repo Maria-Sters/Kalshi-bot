@@ -256,3 +256,115 @@ class ParquetRecorder:
         table = pa.Table.from_pylist(rows, schema=SCHEMA)
         pq.write_table(table, tmp_path, compression="snappy")
         tmp_path.replace(final_path)
+
+
+# -------------------- Sprint 1 backlog: offline compaction --------------------
+
+def compact_partition(part_dir: Path) -> tuple[int, int, int]:
+    """Merge `part-*.parquet` files in `part_dir` into a single `compact-*.parquet`.
+
+    Returns `(files_in, files_out, rows_written)`. `files_out` is 0 when
+    nothing was compacted (single or zero part files, or a `.tmp` file
+    is present indicating the recorder is mid-write).
+
+    Atomicity: writes to `compact-NNNNNN.parquet.tmp` first, then renames.
+    Source `part-*.parquet` files are removed only after the rename
+    succeeds. If the write fails, the tmp file is cleaned up and the
+    source parts stay intact.
+
+    Why offline: keeping compaction out of the recorder's hot path
+    avoids contending with live flushes for the dedicated thread pool.
+    Operators run `scripts/compact_recorder.py` on demand (cron, manual)
+    to consolidate days of accumulated parts into one file per
+    partition.
+
+    Subsequent compaction runs append a new `compact-N` file; existing
+    `compact-*.parquet` files are left alone (read-only history). A
+    future iteration may also coalesce compact-* files when their
+    count grows — out of scope for the v1 backlog item.
+    """
+    log_data = {"part_dir": str(part_dir)}
+
+    if any(part_dir.glob("*.tmp")):
+        log.debug("compact_skip_tmp_present", **log_data)
+        return (0, 0, 0)
+
+    parts = sorted(part_dir.glob("part-*.parquet"))
+    if len(parts) <= 1:
+        # Nothing to merge: 0 parts (empty partition) or 1 part (already
+        # the minimum). Return the input count for caller telemetry.
+        log.debug("compact_skip_insufficient_parts",
+                  part_count=len(parts), **log_data)
+        return (len(parts), 0, 0)
+
+    # Use ParquetFile(p).read() instead of pq.read_table(p) — the latter
+    # uses pyarrow's dataset API, which auto-infers `date` and `market`
+    # columns from the hive-partition path and silently widens the
+    # schema. ParquetFile.read() returns exactly the columns stored in
+    # the file (matching SCHEMA), so the compacted output is shape-
+    # compatible with the recorder's own writes.
+    tables = [pq.ParquetFile(p).read() for p in parts]
+    merged = pa.concat_tables(tables)
+    rows = merged.num_rows
+
+    # Next compact-N sequence number — don't overwrite existing compacts.
+    existing = sorted(part_dir.glob("compact-*.parquet"))
+    next_num = (
+        int(existing[-1].stem.split("-")[1]) + 1 if existing else 0
+    )
+
+    final_name = f"compact-{next_num:06d}.parquet"
+    final_path = part_dir / final_name
+    tmp_path = part_dir / (final_name + ".tmp")
+
+    try:
+        pq.write_table(merged, tmp_path, compression="snappy")
+        tmp_path.replace(final_path)
+    except Exception:
+        # If write or rename failed, clean up the tmp and re-raise.
+        # Sources are still intact so the operator can retry.
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    # Remove sources only after the compact file is durable.
+    for p in parts:
+        p.unlink()
+
+    log.info(
+        "compact_partition_done",
+        files_in=len(parts), rows=rows, output=str(final_path),
+        **log_data,
+    )
+    return (len(parts), 1, rows)
+
+
+def compact_recorder_output(root: Path) -> dict[str, int]:
+    """Walk `root` for `date=*/market=*/` partitions and compact each.
+
+    Returns a summary dict with totals across all partitions visited.
+    Partitions with 0 or 1 part files are counted in `partitions_seen`
+    but not in `partitions_compacted`.
+    """
+    root = Path(root)
+    summary = {
+        "partitions_seen": 0,
+        "partitions_compacted": 0,
+        "files_in": 0,
+        "files_out": 0,
+        "rows_total": 0,
+    }
+    if not root.is_dir():
+        log.warning("compact_root_missing", root=str(root))
+        return summary
+
+    for date_dir in sorted(root.glob("date=*")):
+        for market_dir in sorted(date_dir.glob("market=*")):
+            summary["partitions_seen"] += 1
+            files_in, files_out, rows = compact_partition(market_dir)
+            if files_out > 0:
+                summary["partitions_compacted"] += 1
+                summary["files_in"] += files_in
+                summary["files_out"] += files_out
+                summary["rows_total"] += rows
+    log.info("compact_recorder_output_done", **summary, root=str(root))
+    return summary

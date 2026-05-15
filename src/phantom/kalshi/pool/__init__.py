@@ -23,7 +23,11 @@ from phantom.kalshi.pool.frame import (
 from phantom.kalshi.pool.pool import Pool, PoolConnectionFactory, PoolMetrics
 from phantom.kalshi.pool.reaper import Reaper, ReaperDecision
 from phantom.kalshi.pool.recorder import SCHEMA as RECORDER_SCHEMA
-from phantom.kalshi.pool.recorder import ParquetRecorder
+from phantom.kalshi.pool.recorder import (
+    ParquetRecorder,
+    compact_partition,
+    compact_recorder_output,
+)
 
 __all__ = [
     "RECORDER_SCHEMA",
@@ -41,6 +45,8 @@ __all__ = [
     "Rejected",
     "RejectionReason",
     "SeqDedupe",
+    "compact_partition",
+    "compact_recorder_output",
     "render_dashboard",
     "run_dashboard",
 ]
