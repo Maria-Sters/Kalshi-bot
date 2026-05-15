@@ -94,14 +94,18 @@ class KalshiREST:
         self._base = base
         self._path_prefix = base.path.rstrip("/")
         self._signer = signer
-        self._client = httpx.AsyncClient(
-            http2=True,
-            timeout=timeout_s,
-            headers={"Accept": "application/json", "User-Agent": "phantom-copy/0.0.1"},
-            verify=True,
-            transport=transport,
-            limits=limits or _DEFAULT_LIMITS,
-        )
+        # Stash the client kwargs so _reconnect_client can recreate
+        # the inner httpx.AsyncClient with the same config (notably the
+        # transport, which tests reuse across reconnects).
+        self._client_kwargs: dict[str, Any] = {
+            "http2": True,
+            "timeout": timeout_s,
+            "headers": {"Accept": "application/json", "User-Agent": "phantom-copy/0.0.1"},
+            "verify": True,
+            "transport": transport,
+            "limits": limits or _DEFAULT_LIMITS,
+        }
+        self._client = httpx.AsyncClient(**self._client_kwargs)
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -116,6 +120,42 @@ class KalshiREST:
         path = self._path_prefix + suffix
         return self._base.copy_with(raw_path=path.encode("ascii")), path
 
+    async def _reconnect_client(self) -> None:
+        """Close + recreate the underlying httpx.AsyncClient.
+
+        Kalshi's HTTP/2 server sends a graceful GoAway frame at
+        last_stream_id ~39,999 (~20K client-initiated requests) on a
+        single long-lived connection. After that, the next request
+        raises RemoteProtocolError. Reconnecting lets long-running
+        scripts (backfills) keep going past the limit.
+        """
+        await self._client.aclose()
+        self._client = httpx.AsyncClient(**self._client_kwargs)
+
+    async def _do_request(
+        self,
+        method: str,
+        suffix: str,
+        *,
+        json: dict[str, Any] | None,
+        params: dict[str, Any] | None,
+    ) -> tuple[httpx.Response, str]:
+        """Sign and dispatch one HTTP request. Returns (response, signed_path).
+
+        Raises httpx errors directly — the caller decides retry semantics.
+        Re-signs on each call so a retry after reconnect uses a fresh
+        timestamp (Kalshi rejects signatures older than ~5s).
+        """
+        url, signed_path = self._url(suffix)
+        signed = self._signer.sign(method, signed_path)
+        headers = signed.as_dict()
+        if json is not None:
+            headers["Content-Type"] = "application/json"
+        resp = await self._client.request(
+            method, url, headers=headers, params=params, json=json
+        )
+        return resp, signed_path
+
     async def _request(
         self,
         method: str,
@@ -124,19 +164,32 @@ class KalshiREST:
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        url, signed_path = self._url(suffix)
-        signed = self._signer.sign(method, signed_path)
-        headers = signed.as_dict()
-        if json is not None:
-            headers["Content-Type"] = "application/json"
         try:
-            resp = await self._client.request(
-                method, url, headers=headers, params=params, json=json
+            resp, signed_path = await self._do_request(
+                method, suffix, json=json, params=params,
             )
+        except httpx.RemoteProtocolError as exc:
+            log.warning(
+                "rest_protocol_error_reconnect",
+                method=method, path=suffix, error=str(exc),
+            )
+            await self._reconnect_client()
+            try:
+                resp, signed_path = await self._do_request(
+                    method, suffix, json=json, params=params,
+                )
+            except httpx.HTTPError as exc2:
+                log.error(
+                    "rest_transport_error",
+                    method=method, path=suffix,
+                    error=str(exc2), error_type=type(exc2).__name__,
+                )
+                raise
         except httpx.HTTPError as exc:
             log.error(
                 "rest_transport_error",
-                method=method, path=signed_path, error=str(exc), error_type=type(exc).__name__,
+                method=method, path=suffix,
+                error=str(exc), error_type=type(exc).__name__,
             )
             raise
         if resp.status_code >= 400:

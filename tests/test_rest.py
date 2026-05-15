@@ -263,3 +263,108 @@ def test_cancel_order_validates_id(keypair: tuple[bytes, rsa.RSAPublicKey]) -> N
 
     with pytest.raises(ValueError, match="order_id"):
         asyncio.run(call())
+
+
+# -------------------- Day 7 (a): HTTP/2 reconnect on RemoteProtocolError --------------------
+
+async def test_request_retries_once_on_remote_protocol_error(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """First call raises RemoteProtocolError (Kalshi HTTP/2 GoAway shape),
+    reconnect + retry succeeds and returns the parsed response.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError(
+                "<ConnectionTerminated error_code:0, last_stream_id:39999>"
+            )
+        return httpx.Response(200, json={"balance": 12345, "payout": 0})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(DEMO_BASE, signer, transport=transport) as rest:
+        balance = await rest.get_balance()
+
+    assert balance.balance_cents == 12345
+    assert calls == 2  # exactly one retry
+
+
+async def test_request_raises_if_retry_also_fails(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """If both the initial call and the retry raise, propagate the second error.
+
+    The retry is a one-shot — no exponential backoff, no second retry.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.RemoteProtocolError(f"call {calls} terminated")
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(DEMO_BASE, signer, transport=transport) as rest:
+        with pytest.raises(httpx.RemoteProtocolError, match="call 2"):
+            await rest.get_balance()
+    assert calls == 2  # one initial + one retry, then give up
+
+
+async def test_request_does_not_retry_on_other_httpx_errors(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """Only RemoteProtocolError (the GoAway shape) triggers reconnect+retry.
+
+    ConnectError / TimeoutError / etc. bubble up on the first failure.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("simulated connection refused")
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(DEMO_BASE, signer, transport=transport) as rest:
+        with pytest.raises(httpx.ConnectError):
+            await rest.get_balance()
+    assert calls == 1  # NO retry
+
+
+async def test_reconnect_replaces_inner_client_instance(
+    keypair: tuple[bytes, rsa.RSAPublicKey],
+) -> None:
+    """After RemoteProtocolError, the inner httpx.AsyncClient is a new instance.
+
+    Confirms the reconnect actually rebuilds the client (not just retries on
+    the same closed one). The transport is reused — that's what lets
+    MockTransport-based tests work across the reconnect boundary.
+    """
+    pem, _ = keypair
+    signer = KalshiSigner("kid", pem)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError("goaway")
+        return httpx.Response(200, json={"balance": 0, "payout": 0})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(DEMO_BASE, signer, transport=transport) as rest:
+        first_client = rest._client
+        await rest.get_balance()
+        second_client = rest._client
+
+    assert first_client is not second_client
+    assert calls == 2
