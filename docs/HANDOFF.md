@@ -1,22 +1,28 @@
 # Handoff — Resume mid-Sprint 4
 
-**Last touched:** 2026-05-14 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired all committed)
-**Last commit:** `bf9e668` — `feat(backtest): Sprint 4 Day 7 (c+) — wire RiskValidator into backtest harness`
-**Branch state:** 19+ commits ahead of `origin/main` (this commit makes it 20; includes Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a/c/c-wired, and this doc commit)
-**Tests:** 778 passing, ruff clean
+**Last touched:** 2026-05-15 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired, and 9 all committed)
+**Last commit:** `8cb5b2c` — `feat(kalshi): Sprint 4 Day 9 (H3) — TLS cert pinning via CA bundle`
+**Branch state:** 22+ commits ahead of `origin/main` (this commit makes it 23; includes Sprints 2, 3, plus Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a/c/c-wired, 9 M1+H3, and this doc commit)
+**Tests:** 787 passing, ruff clean
 **Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). HTTP/2 fix shipped in `c3e1501`; env flip is still operator-driven. See "Backfill failure post-mortem" below.
 
 ---
 
 ## TL;DR — what to do first
 
-1. **Flip `PHANTOM_ENV=prod` in `.env` and re-run the backfill.** This is the only Day 7 task remaining. HTTP/2 reconnect shipped in `c3e1501`, so a long-running backfill can now survive past Kalshi's ~20K-request GoAway. The 0-trades result from `b4ac9nv5m` was rooted in the demo environment (verified: demo `/markets/trades` returns valid `{cursor, trades: []}` for both T- and B-prefix tickers — endpoint and routing both work; demo just has no real volume). Before re-running, clear the 176 stale `backfill_progress` rows (see "Cleanup before retrying backfill" below).
+1. **Flip `PHANTOM_ENV=prod` in `.env` and re-run the backfill.** This is the only AI-doable Day 7 task remaining (it's operator-driven because of the real-money implications). HTTP/2 reconnect shipped in `c3e1501`, so a long-running backfill can now survive past Kalshi's ~20K-request GoAway. The 0-trades result from `b4ac9nv5m` was rooted in the demo environment (verified: demo `/markets/trades` returns valid `{cursor, trades: []}` for both T- and B-prefix tickers — endpoint and routing both work; demo just has no real volume). Before re-running, clear the 176 stale `backfill_progress` rows (see "Cleanup before retrying backfill" below).
 
-2. **Day 9 work is unblocked.** Sprint 1 backlog items still pending:
-   - **PEM zeroization (M1):** zero out private-key bytes in `KalshiSigner` after each sign so they don't linger in memory.
-   - **TLS cert pinning (H3):** pin Kalshi's cert thumbprint in `KalshiREST` so a MITM with a different chain fails handshake.
+2. **(Optional) Populate the TLS pin bundle** to enable Day 9 H3 enforcement in prod. The mechanism is shipped (`8cb5b2c`); the bundle file is operator-provisioned:
+   ```powershell
+   # 1) extract Kalshi's cert chain
+   openssl s_client -connect api.elections.kalshi.com:443 -showcerts < /dev/null
+   # 2) concatenate the chain into data/certs/kalshi.pem
+   # 3) add to .env:
+   #    PHANTOM_KALSHI_TLS_CA_BUNDLE=data/certs/kalshi.pem
+   ```
+   Without this, TLS verification still works (OS trust store); with it, MITM via a different CA fails the handshake.
 
-3. **Days 5/8/10 stay blocked** on a successful backfill landing real trade volume. After `(1)` above lands prod data, Day 8's real-Kalshi sweep becomes the next big work item.
+3. **Days 5/8/10 stay blocked** on a successful backfill landing real trade volume. After `(1)` above lands prod data, Day 8's real-Kalshi sweep becomes the next big work item, Day 10 closes the sprint with retro + tag.
 
 ---
 
@@ -26,45 +32,40 @@ Copy and paste verbatim:
 
 ```
 I'm resuming work on the PHANTOM COPY Kalshi trading bot at
-C:\Users\Tulu\projects\phantom-copy. Sprint 4 Day 7 is done on the
-code side: Days 1-2, 3, 4, 6, 6.5, 7a (HTTP/2 reconnect), 7c (risk
-validator enforcement), and 7c-wired (validator threaded through
-run_backtest) are all committed. 20 commits ahead of origin/main,
-778 tests, ruff clean.
+C:\Users\Tulu\projects\phantom-copy. Sprint 4 is mostly shipped on
+the code side: Days 1-2, 3, 4, 6, 6.5, 7a (HTTP/2 reconnect),
+7c (risk validator enforcement), 7c-wired (validator threaded
+through run_backtest), and 9 (PEM zeroization + TLS cert pinning)
+are all committed. 23 commits ahead of origin/main, 787 tests,
+ruff clean.
 
-The 7b operator step (PHANTOM_ENV=demo→prod + backfill retry) is the
-only Day 7 item remaining. Then Day 9 (PEM zeroization + TLS pinning)
-is unblocked. Days 5/8/10 remain blocked on the backfill landing
-real trade volume.
+Remaining work is operator + data:
+  - 7b: PHANTOM_ENV=demo→prod + backfill retry. The HTTP/2
+    reconnect in c3e1501 lets long-running backfills survive
+    Kalshi's GoAway at ~20K requests.
+  - Optional H3 cert pin: populate data/certs/kalshi.pem via
+    `openssl s_client` against api.elections.kalshi.com:443,
+    then set PHANTOM_KALSHI_TLS_CA_BUNDLE in .env.
+  - Days 5, 8, 10 remain blocked on the backfill landing real
+    trade volume.
 
 Read docs/HANDOFF.md and the latest journal entry
 (docs/JOURNAL/2026-06-14-day6.md) for full state. Then:
 
-  1. Run `uv run pytest -q` to confirm 778 tests still pass.
+  1. Run `uv run pytest -q` to confirm 787 tests still pass.
   2. Run `uv run ruff check src tests scripts` to confirm clean.
-  3. Verify data/kxbtc.duckdb is in a clean state (176 stale
-     backfill_progress rows from the failed run; 0 trades) —
+  3. Clean stale DuckDB state before retrying the backfill:
      `rm data/kxbtc.duckdb data/kxbtc.duckdb.wal data/kxbtc-backfill.log`
-     before retrying so the new run doesn't skip those tickers as
-     "done".
-  4. Decide on the order:
-     - Option A: do 7b now (flip env, retry backfill) so Day 8 work
-       has data flowing while you do Day 9.
-     - Option B: do Day 9 (PEM zeroization + TLS pinning) first,
-       then 7b.
-     - Both are independent of each other.
-
-Day 9 details:
-  - PEM zeroization: KalshiSigner currently holds the PEM bytes for
-    the lifetime of the process; zero them after the per-request
-    signature is computed (or hold a cached signer + zero on close).
-    Test that the buffer is wiped on signer drop / aclose.
-  - TLS cert pinning: pin Kalshi's cert thumbprint in KalshiREST so
-    a MITM with a different chain fails handshake. Use httpx's
-    `verify=ssl.SSLContext` with pinned cert verification.
-
-Day 5 (real-Kalshi mid-check) + Day 8 (real-Kalshi sweep) +
-Day 10 (notebook + retro) still blocked on a successful backfill.
+     (176 backfill_progress rows from the failed b4ac9nv5m run would
+     otherwise cause the retry to skip those tickers as "done").
+  4. Flip PHANTOM_ENV=prod in .env and re-run
+     scripts/backfill_kxbtc.py --months 3 --series KXBTC --db
+     data/kxbtc.duckdb. Monitor data/kxbtc-backfill.log for the
+     first trades_inserted > 0 event (confirms prod data flowing).
+  5. When the backfill lands, Day 8 (real-Kalshi sweep +
+     reconciliation vs Sprint 3 hybrid) is the next big work
+     item, followed by Day 10 (notebook + retro + sprint-4-complete
+     tag).
 ```
 
 ---
@@ -288,7 +289,7 @@ here. Filed in HANDOFF.md as Day 7 work.
 | 6.5 | Fast market enumeration hotfix (visibility + filter + T-prefix) | ✅ done | `916456c` |
 | 7 | HTTP/2 reconnect + risk validator (enforcement + wiring) | ✅ (a)+(c)+(c+) done; (b) env flip operator-driven | `c3e1501`, `ac1395b`, `bf9e668` |
 | 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⏸ blocked on data | — |
-| 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ⏸ partially blocked | — |
+| 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ✅ M1+H3 shipped; ladder stretch blocked on Day 8 data | `2e01863`, `8cb5b2c` |
 | 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ blocked on Day 8 | — |
 
 ---
@@ -320,9 +321,9 @@ Sprint 4 acceptance criteria status:
 | 3 | Reconciliation between hybrid and real-Kalshi documented | Day 10, blocked on Day 8 |
 | 4 | Live pool ↔ strategy adapter passes 1-hour acceptance run | Day 6 code done; live run is operator step |
 | 5 | Risk validator rejects synthetic test case + emits right NoOp | ✅ done (`ac1395b` + `bf9e668`) |
-| 6 | PEM zeroization + TLS pinning shipped + tested | Day 9, unblocked |
+| 6 | PEM zeroization + TLS pinning shipped + tested | ✅ done (`2e01863` + `8cb5b2c`) |
 | 7 | 8-scenario regression stays 8/8 | ✅ (re-verified by midcheck on hybrid) |
-| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 778 passing |
+| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 787 passing |
 
 ---
 
@@ -411,9 +412,9 @@ tests/
 ## Things deferred / open items (Sprint 4 + earlier)
 
 - **Day 7 is done except (b):** (a) HTTP/2 reconnect (`c3e1501`), (c) risk validator enforcement (`ac1395b`), and (c+) validator wired into `run_backtest` (`bf9e668`) all committed. (b) `PHANTOM_ENV=prod` in `.env` + backfill retry remains operator-driven (real-money implication).
+- **Day 9 (M1+H3) shipped:** PEM zeroization (`2e01863`) + TLS cert pinning mechanism (`8cb5b2c`). H3 has an operator-provisioning step (extract Kalshi's cert chain into a PEM bundle and point `PHANTOM_KALSHI_TLS_CA_BUNDLE` at it); without that step, TLS still works via OS trust store but no pinning is in effect.
 - **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing real trade data, which requires the (b) env flip above.
 - **Live integration acceptance run** for Sprint 1 — still operator-driven; closes `sprint-1-complete` tag (still held).
-- **Sprint 1 backlog: PEM zeroization (M1), TLS cert pinning (H3)** — Day 9 work, unblocked.
 - **Ladder calibration on real data (Day 9 stretch)** — depends on Day 8 sweep results.
 - **Switching resolution to real Kalshi settlement** — Day 3 loader currently uses real BTC close vs threshold (same as Sprint 3 hybrid). Sprint 5+ may switch to Kalshi's `result` field once we add it to `MarketCandidate`.
 - **Coinbase historical loader fallback** — Sprint 4 was supposed to add this as a "if Binance.us has data quality issues" plan B. Not done yet; deferred to Sprint 5 unless Day 8 sweep reveals data issues.
@@ -431,7 +432,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 778 passed
+uv run pytest -q               # → 787 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -461,6 +462,9 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+8cb5b2c  feat(kalshi): Sprint 4 Day 9 (H3) — TLS cert pinning via CA bundle
+2e01863  feat(auth): Sprint 4 Day 9 (M1) — PEM zeroization defense in depth
+e3aa608  docs: update HANDOFF.md after Sprint 4 Day 7 (a)+(c)+(c+) shipped
 bf9e668  feat(backtest): Sprint 4 Day 7 (c+) — wire RiskValidator into backtest harness
 ac1395b  feat(execution): Sprint 4 Day 7 (c) — risk_validator size + daily-loss enforcement
 c3e1501  feat(kalshi): Sprint 4 Day 7 (a) — HTTP/2 reconnect on RemoteProtocolError
@@ -485,4 +489,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. Start with the kickoff prompt above; clean the stale DuckDB state; flip `PHANTOM_ENV=prod` and retry the backfill (the HTTP/2 reconnect will keep it running past Kalshi's GoAway). While that runs, do Day 9 (PEM zeroization + TLS pinning). When the backfill lands, Day 8 (real-Kalshi sweep + reconciliation vs Sprint 3 hybrid) is the next big work item.
+That's it. The next session has everything it needs. Start with the kickoff prompt above; clean the stale DuckDB state; flip `PHANTOM_ENV=prod` and retry the backfill (the HTTP/2 reconnect will keep it running past Kalshi's GoAway). Optionally populate `data/certs/kalshi.pem` and set `PHANTOM_KALSHI_TLS_CA_BUNDLE` to activate the Day 9 H3 cert pin. When the backfill lands, Day 8 (real-Kalshi sweep + reconciliation vs Sprint 3 hybrid) is the next big work item, then Day 10 closes the sprint with retro + tag.
