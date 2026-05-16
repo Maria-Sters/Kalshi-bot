@@ -1,4 +1,4 @@
-"""Type 1 parameter sweep — synthetic (Sprint 2 Day 8) or hybrid (Sprint 3 Day 8).
+"""Type 1 parameter sweep — synthetic, hybrid, or real-Kalshi.
 
 Generates BacktestWindows, runs a parameter grid through chronological
 time-series CV (60/20/20), ranks by validation mean PnL per trade (with
@@ -6,12 +6,16 @@ a min-trade floor), and re-tests the winner on held-out data. Optionally
 gates on a worst-cohort PnL floor (Sprint 3 Day 4). Exits 0 iff the
 winner passes the OOS-degradation guard AND the cohort gate (if set).
 
-Two data sources:
+Three data sources:
   - Synthetic (default): geometric-random-walk BTC + synth Kalshi book.
     Fast, deterministic by --seed, reproduces Sprint 2 results.
   - Hybrid (--hybrid): real Binance 1m klines from `data/binance.duckdb`
     + synth Kalshi book. Real BTC microstructure; real UTC timestamps
-    so cohort labels are meaningful.
+    so cohort labels are meaningful. Sprint 3 Day 8.
+  - Real Kalshi (--kalshi-db PATH): real Kalshi trades from a backfill
+    DuckDB (KXBTC or KXBTC15M) + real Binance BTC. Sprint 4 Day 8 pivot
+    — Sprint 4 acceptance #2 satisfaction path. Requires both
+    `data/binance.duckdb` (BTC ground truth) and the Kalshi DB.
 
 This is the playbook's "99 of 100 ideas die here" gate.
 
@@ -22,6 +26,12 @@ Usage:
     # Sprint 3 hybrid sweep — real BTC over a 6-month range
     uv run python scripts/sweep_type1.py --hybrid \
         --start 2025-11-15 --end 2026-05-14 --grid wide \
+        --worst-cohort-floor -5
+
+    # Sprint 4 real-Kalshi sweep — KXBTC15M dataset
+    uv run python scripts/sweep_type1.py \
+        --kalshi-db data/kxbtc15m.duckdb \
+        --start 2026-05-02 --end 2026-05-16 --grid wide \
         --worst-cohort-floor -5
 """
 from __future__ import annotations
@@ -36,9 +46,11 @@ import duckdb
 
 from phantom.backtest import (
     HybridConfig,
+    RealKalshiConfig,
     SweepConfig,
     SyntheticConfig,
     generate_hybrid_windows,
+    generate_real_kalshi_windows,
     generate_synthetic_windows,
     rank_by,
     run_full_pipeline,
@@ -140,6 +152,47 @@ def _hybrid_windows(args: argparse.Namespace) -> tuple:
     return ds.windows
 
 
+def _real_kalshi_windows(args: argparse.Namespace) -> tuple:
+    """Build real-Kalshi windows from the KXBTC backfill + Binance cache.
+
+    Reads both DBs read-only so the script can run alongside an in-flight
+    backfill writer without conflicting on the DuckDB exclusive lock.
+    The series (KXBTC 1h vs KXBTC15M) is auto-detected from the markets
+    table per the loader's `_window_seconds_for_series` logic.
+    """
+    kalshi_path = Path(args.kalshi_db)
+    binance_path = Path(args.db)
+    if not kalshi_path.is_file():
+        print(f"ERROR: Kalshi DB not found at {kalshi_path}. "
+              f"Run scripts/backfill_kxbtc.py first.", file=sys.stderr)
+        raise SystemExit(2)
+    if not binance_path.is_file():
+        print(f"ERROR: Binance cache not found at {binance_path}. "
+              f"Run scripts/backfill_binance.py first.", file=sys.stderr)
+        raise SystemExit(2)
+    start_ms = int(datetime.fromisoformat(args.start)
+                   .replace(tzinfo=UTC).timestamp() * 1000)
+    end_ms = int(datetime.fromisoformat(args.end)
+                 .replace(tzinfo=UTC).timestamp() * 1000)
+    if start_ms >= end_ms:
+        print(f"ERROR: --start ({args.start}) must precede --end ({args.end})",
+              file=sys.stderr)
+        raise SystemExit(2)
+    kalshi_conn = duckdb.connect(str(kalshi_path), read_only=True)
+    binance_conn = duckdb.connect(str(binance_path), read_only=True)
+    try:
+        ds = generate_real_kalshi_windows(
+            kalshi_conn, binance_conn, start_ms, end_ms,
+            config=RealKalshiConfig(
+                min_trades_per_window=args.min_trades_per_window,
+            ),
+        )
+    finally:
+        kalshi_conn.close()
+        binance_conn.close()
+    return ds.windows
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     # Data source selection
@@ -164,6 +217,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="Binance cache path for --hybrid (default data/binance.duckdb)")
     p.add_argument("--ticks-per-window", type=int, default=10,
                    help="Ticks per hybrid window (default 10)")
+    # Real-Kalshi-mode args
+    p.add_argument("--kalshi-db", default=None,
+                   help="Path to Kalshi backfill DuckDB (e.g. data/kxbtc15m.duckdb). "
+                        "When set, sweep runs against real Kalshi trades + real Binance "
+                        "instead of synthetic or hybrid windows. Requires --start/--end. "
+                        "Implies the loader auto-detects series (1h KXBTC vs 15min KXBTC15M).")
+    p.add_argument("--min-trades-per-window", type=int, default=3,
+                   help="Minimum Kalshi trades per window for inclusion in the "
+                        "real-Kalshi loader (default 3; only used with --kalshi-db)")
     # Sweep args
     p.add_argument("--grid", default="default", help="tiny|default|wide")
     p.add_argument("--min-trades", type=int, default=10,
@@ -181,7 +243,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
 
-    if args.hybrid:
+    if args.kalshi_db is not None and args.hybrid:
+        print("ERROR: --kalshi-db and --hybrid are mutually exclusive "
+              "(both are real-data modes — pick one).", file=sys.stderr)
+        return 2
+
+    if args.kalshi_db is not None:
+        if args.start is None or args.end is None:
+            print("ERROR: --kalshi-db requires --start and --end", file=sys.stderr)
+            return 2
+        print(f"Loading real-Kalshi windows from {args.kalshi_db} + {args.db} "
+              f"({args.start} -> {args.end})...")
+        windows = _real_kalshi_windows(args)
+        n_windows = len(windows)
+        print(f"  Real-Kalshi windows generated: {n_windows}")
+        if n_windows == 0:
+            print("ERROR: no windows produced. Check the Kalshi DB has trades "
+                  "in this range AND the Binance cache covers the window edges.",
+                  file=sys.stderr)
+            return 1
+    elif args.hybrid:
         if args.start is None or args.end is None:
             print("ERROR: --hybrid requires --start and --end", file=sys.stderr)
             return 2
