@@ -644,3 +644,201 @@ async def test_router_filters_historical_source_client_side(
             "KXBTC", min_settled_ts=min_ts, max_settled_ts=max_ts,
         )
     assert [c.ticker for c in out] == ["IN"]
+
+
+# -----------------------------------------------------------------------------
+# Sprint 5 follow-up: cursor pagination on /markets/trades + /historical/trades
+# -----------------------------------------------------------------------------
+
+
+def _paginated_handler(
+    path: str,
+    pages: list[dict[str, Any]],
+) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    """Mock that walks through `pages` in order, matched by cursor on `path`.
+
+    Page i returns `pages[i]`. Each page should set its "cursor" field to
+    a non-empty string to advance, and "" (or omit) on the last page. The
+    client is expected to thread cursor[i] -> page[i+1].
+    """
+    captured: list[httpx.Request] = []
+    state: dict[str, int] = {"next_page": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if not request.url.path.endswith(path):
+            return httpx.Response(404, json={"error": "not found"})
+        # The client sets a `cursor` query param on requests 2..N. We
+        # don't validate the value here — just serve the next page in
+        # sequence. The cursor's actual value is the mock's contract
+        # with the client, which we check in the dedicated cursor-threading
+        # test below.
+        idx = state["next_page"]
+        if idx >= len(pages):
+            return httpx.Response(200, json={"trades": [], "cursor": ""})
+        state["next_page"] = idx + 1
+        return httpx.Response(200, json=pages[idx])
+
+    return httpx.MockTransport(handler), captured
+
+
+async def test_pagination_walks_until_cursor_empty(signer: KalshiSigner) -> None:
+    """Multi-page /markets/trades response is fully drained."""
+    # Build 3 pages with distinct trades (distinct created_times so the
+    # backfill's downstream dedupe doesn't collapse them across pages).
+    pages: list[dict[str, Any]] = []
+    for page_idx in range(3):
+        trades = [
+            _live_trade(
+                count=page_idx * 100 + k + 1,
+                created_time=f"2026-05-14T17:00:{page_idx:02d}.{k:03d}Z",
+            )
+            for k in range(3 if page_idx < 2 else 2)
+        ]
+        cursor = "p" + str(page_idx + 2) if page_idx < 2 else ""
+        pages.append({"trades": trades, "cursor": cursor})
+
+    transport, captured = _paginated_handler("/markets/trades", pages)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    # 3 + 3 + 2 = 8 across all pages.
+    assert len(trades) == 8
+    # Exactly 3 HTTP calls: page1 (no cursor), page2 (cursor=p2), page3 (cursor=p3).
+    assert len(captured) == 3
+    # Page 1 has no cursor; pages 2-3 do.
+    cursors = [
+        dict(httpx.QueryParams(r.url.query.decode())).get("cursor")
+        for r in captured
+    ]
+    assert cursors == [None, "p2", "p3"]
+
+
+async def test_pagination_stops_when_no_more_cursor(signer: KalshiSigner) -> None:
+    """Single-page response (cursor='' or absent) returns immediately, no
+    spurious follow-up calls."""
+    pages = [{"trades": [_live_trade()], "cursor": ""}]
+    transport, captured = _paginated_handler("/markets/trades", pages)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    assert len(trades) == 1
+    assert len(captured) == 1
+
+
+async def test_pagination_handles_missing_cursor_field(signer: KalshiSigner) -> None:
+    """If the server omits `cursor` entirely on the last page, terminate."""
+    pages = [{"trades": [_live_trade()]}]  # no cursor key
+    transport, captured = _paginated_handler("/markets/trades", pages)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    assert len(trades) == 1
+    assert len(captured) == 1
+
+
+async def test_pagination_returns_partial_on_mid_stream_error(
+    signer: KalshiSigner,
+) -> None:
+    """When page 2 errors, return page-1 trades + log the error. Don't crash."""
+    state = {"count": 0}
+    page1 = {"trades": [_live_trade(count=k + 1) for k in range(3)], "cursor": "p2"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["count"] += 1
+        if state["count"] == 1:
+            return httpx.Response(200, json=page1)
+        return httpx.Response(500, json={"error": "boom"})
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    # Page 1's trades survive; page 2's failure logged.
+    assert len(trades) == 3
+    assert state["count"] >= 2  # page 1 + at least one failed retry
+
+
+async def test_pagination_stops_at_max_pages_cap(signer: KalshiSigner) -> None:
+    """A misbehaving server that always returns a fresh cursor still terminates."""
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        # Always advertise more pages — only the page cap stops us.
+        return httpx.Response(200, json={
+            "trades": [_live_trade(
+                count=call_count["n"],
+                created_time=f"2026-05-14T17:{call_count['n']:02d}:00Z",
+            )],
+            "cursor": f"page{call_count['n']}",
+        })
+
+    transport = httpx.MockTransport(handler)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    # The cap is 20 pages (see _MAX_PAGES_PER_CHUNK).
+    assert call_count["n"] == 20
+    assert len(trades) == 20  # one trade per page in this mock
+
+
+async def test_pagination_terminates_on_empty_page_with_cursor(
+    signer: KalshiSigner,
+) -> None:
+    """Defensive: server returns cursor='next' but trades=[] — don't loop forever."""
+    page1 = {"trades": [_live_trade()], "cursor": "p2"}
+    page2 = {"trades": [], "cursor": "p3"}  # empty page but still claims more
+    pages = [page1, page2]
+    transport, captured = _paginated_handler("/markets/trades", pages)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        start = NOW_MS - (30 * 86400 * 1000)
+        end = NOW_MS
+        trades = await router.get_trades("M", start, end)
+    assert len(trades) == 1
+    # Two calls: page 1 + page 2 (which returns empty and stops).
+    assert len(captured) == 2
+
+
+async def test_historical_endpoint_also_paginates(signer: KalshiSigner) -> None:
+    """The same pagination logic applies to /historical/trades for >90-day-old data."""
+    pages = [
+        {"trades": [_historical_trade(ts_ms=1, count=k + 1) for k in range(2)],
+         "cursor": "h2"},
+        {"trades": [_historical_trade(ts_ms=2, count=10 + k) for k in range(3)],
+         "cursor": ""},
+    ]
+    transport, captured = _paginated_handler("/historical/trades", pages)
+    async with KalshiREST(
+        "https://demo-api.kalshi.co/trade-api/v2", signer, transport=transport,
+    ) as rest:
+        router = HistoricalRouter(rest, clock=_clock)
+        # Range fully in historical territory (>90 days ago).
+        end = NOW_MS - (200 * 86400 * 1000)
+        start = end - (86400 * 1000)
+        trades = await router.get_trades("M", start, end)
+    assert len(trades) == 5
+    assert len(captured) == 2

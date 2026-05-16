@@ -464,44 +464,111 @@ class HistoricalRouter:
     async def _fetch_historical(
         self, ticker: str, start_ms: int, end_ms: int
     ) -> list[Trade]:
-        try:
-            data = await self._rest._request(
-                "GET", "/historical/trades",
-                params={
-                    "ticker": ticker,
-                    "min_ts": start_ms // 1000,
-                    "max_ts": end_ms // 1000,
-                    "limit": 1000,
-                },
-            )
-        except KalshiAPIError as exc:
-            log.warning(
-                "historical_fetch_failed",
-                ticker=ticker, status=exc.status_code, body=exc.body[:200],
-            )
-            return []
-        return _parse_trade_list(data, default_ticker=ticker)
+        return await _fetch_paginated(
+            self._rest,
+            "/historical/trades",
+            ticker=ticker,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            error_event="historical_fetch_failed",
+        )
 
     async def _fetch_live(
         self, ticker: str, start_ms: int, end_ms: int
     ) -> list[Trade]:
+        return await _fetch_paginated(
+            self._rest,
+            "/markets/trades",
+            ticker=ticker,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            error_event="live_fetch_failed",
+        )
+
+
+# ---- pagination -----------------------------------------------------------
+
+# Trade fetches from /markets/trades and /historical/trades both return up to
+# `limit` items per page and a `cursor` field that, when non-empty, points at
+# the next page. The Kalshi server enforces a hard 1000-per-page cap, so any
+# market with more than 1000 trades in the requested time range needs cursor
+# pagination — this is the case for KXBTC15M markets which routinely show
+# 4000+ trades in a single 15-min window (probe-3, Sprint 4 Day 8).
+#
+# `max_pages` caps a single chunk at 20 pages (= 20,000 trades) to bound
+# runtime for pathological responses. A KXBTC15M market hitting that cap
+# would be a noteworthy outlier; we log + return what we have rather than
+# loop forever.
+_TRADES_PER_PAGE = 1000
+_MAX_PAGES_PER_CHUNK = 20
+
+
+async def _fetch_paginated(
+    rest: KalshiREST,
+    path: str,
+    *,
+    ticker: str,
+    start_ms: int,
+    end_ms: int,
+    error_event: str,
+    max_pages: int = _MAX_PAGES_PER_CHUNK,
+) -> list[Trade]:
+    """Page a `/trades`-style endpoint to exhaustion or `max_pages` cap.
+
+    Sprint 5 (Sprint 4 Day 8 Option B follow-up). The pre-Sprint 5 code did
+    a single request per chunk with `limit=1000`, capturing only the most
+    recent ~1000 trades per market. KXBTC15M markets have 4000+ trades each
+    in their 15-min window, so the pre-pagination code lost ~80% of the
+    early-window data — the exact data Step 6's regime classifier would
+    need to characterize wide vs tight regimes.
+
+    On any `KalshiAPIError` during a page request, the function logs and
+    returns the trades collected from earlier pages (partial result is
+    better than no result for a long-running backfill). The page cap is
+    cosmetic protection against pathological responses; in practice
+    Kalshi's per-(ticker, 1-day-chunk) volume is well under 20K trades.
+    """
+    base_params: dict[str, Any] = {
+        "ticker": ticker,
+        "min_ts": start_ms // 1000,
+        "max_ts": end_ms // 1000,
+        "limit": _TRADES_PER_PAGE,
+    }
+    collected: list[Trade] = []
+    cursor: str | None = None
+    for page_num in range(max_pages):
+        params = dict(base_params)
+        if cursor:
+            params["cursor"] = cursor
         try:
-            data = await self._rest._request(
-                "GET", "/markets/trades",
-                params={
-                    "ticker": ticker,
-                    "min_ts": start_ms // 1000,
-                    "max_ts": end_ms // 1000,
-                    "limit": 1000,
-                },
-            )
+            data = await rest._request("GET", path, params=params)
         except KalshiAPIError as exc:
             log.warning(
-                "live_fetch_failed",
-                ticker=ticker, status=exc.status_code, body=exc.body[:200],
+                error_event,
+                ticker=ticker,
+                page=page_num,
+                status=exc.status_code,
+                body=exc.body[:200],
+                collected_before_error=len(collected),
             )
-            return []
-        return _parse_trade_list(data, default_ticker=ticker)
+            return collected
+        page = _parse_trade_list(data, default_ticker=ticker)
+        collected.extend(page)
+        next_cursor = data.get("cursor") if isinstance(data, dict) else None
+        if not isinstance(next_cursor, str) or not next_cursor:
+            return collected
+        if not page:
+            # Cursor returned but page empty — treat as end-of-stream to avoid
+            # an infinite loop on a misbehaving server.
+            return collected
+        cursor = next_cursor
+    log.warning(
+        "trades_fetch_hit_page_cap",
+        ticker=ticker,
+        max_pages=max_pages,
+        collected=len(collected),
+    )
+    return collected
 
 
 def _parse_trade_list(data: dict[str, Any], *, default_ticker: str) -> list[Trade]:
