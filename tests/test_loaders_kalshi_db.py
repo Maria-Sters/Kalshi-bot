@@ -113,6 +113,31 @@ def _open_kalshi_trades_db() -> duckdb.DuckDBPyConnection:
     return conn
 
 
+def _open_kalshi_db_with_markets() -> duckdb.DuckDBPyConnection:
+    """Like `_open_kalshi_trades_db` but also creates the Day 8 markets table."""
+    conn = _open_kalshi_trades_db()
+    conn.execute("""
+        CREATE TABLE markets (
+            ticker TEXT PRIMARY KEY,
+            series TEXT NOT NULL,
+            strike_usd DOUBLE NOT NULL,
+            close_time_ms BIGINT NOT NULL
+        )
+    """)
+    return conn
+
+
+def _insert_market(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    ticker: str, series: str, strike_usd: float, close_time_ms: int,
+) -> None:
+    conn.execute(
+        "INSERT INTO markets VALUES (?, ?, ?, ?)",
+        [ticker, series, strike_usd, close_time_ms],
+    )
+
+
 def _insert_trade(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -467,3 +492,253 @@ def test_ticks_have_valid_bid_ask() -> None:
         assert 1 <= tick.yes_bid_cents <= 99
         assert 1 <= tick.yes_ask_cents <= 99
         assert tick.yes_bid_cents < tick.yes_ask_cents
+
+
+# -----------------------------------------------------------------------------
+# Sprint 4 Day 8 pivot: KXBTC15M + markets-table lookup + backward compat
+# -----------------------------------------------------------------------------
+
+
+def test_load_markets_index_returns_empty_when_table_missing() -> None:
+    """Old T-prefix DBs predate the markets table — loader must tolerate this."""
+    from phantom.backtest.loaders.kalshi_db import _load_markets_index
+    conn = _open_kalshi_trades_db()  # no markets table
+    assert _load_markets_index(conn) == {}
+
+
+def test_load_markets_index_round_trips_records() -> None:
+    from phantom.backtest.loaders.kalshi_db import _load_markets_index
+    conn = _open_kalshi_db_with_markets()
+    _insert_market(
+        conn,
+        ticker="KXBTC15M-26MAY160830-30",
+        series="KXBTC15M",
+        strike_usd=78039.08,
+        close_time_ms=1778934600000,
+    )
+    idx = _load_markets_index(conn)
+    assert idx == {
+        "KXBTC15M-26MAY160830-30": ("KXBTC15M", 78039.08, 1778934600000),
+    }
+
+
+def test_window_seconds_for_series_kxbtc15m() -> None:
+    from phantom.backtest.loaders.kalshi_db import _window_seconds_for_series
+    # KXBTC15M is always 900s regardless of caller default.
+    assert _window_seconds_for_series("KXBTC15M", default=3600) == 900
+    assert _window_seconds_for_series("KXBTC15M", default=60) == 900
+    # Anything else honors the default.
+    assert _window_seconds_for_series("KXBTC", default=3600) == 3600
+    assert _window_seconds_for_series("KXBTC", default=60) == 60
+    assert _window_seconds_for_series("UNKNOWN", default=120) == 120
+
+
+def test_kxbtc15m_market_produces_window_via_markets_table() -> None:
+    """Happy path: KXBTC15M ticker can't self-decode strike or close_time —
+    the loader resolves both from the markets table and uses a 900s window."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 16, 12, 30)
+    open_ms = close_ms - 900_000  # 15 min
+    ticker = "KXBTC15M-26MAY161230-30"
+    _insert_market(
+        kalshi,
+        ticker=ticker, series="KXBTC15M",
+        strike_usd=78_039.08, close_time_ms=close_ms,
+    )
+
+    # 5 trades inside the 15-min window.
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 120_000,  # every 2 minutes
+            price_cents=price,
+        )
+
+    # Seed Binance for the open-5 to close+5 envelope (25 min total of 1-min bars).
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000,
+        bar_count=25,
+        prices=[78_000.0 + i * 5 for i in range(25)],  # rising 78000 → 78120
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 16, 12), _at(2026, 5, 16, 13),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    assert w.market_ticker == ticker
+    # Window should be 900s (not the default 3600s).
+    assert w.window_close_at - w.window_open_at == 900.0
+    assert len(w.ticks) == 5
+    # final_btc=78120, strike=78039.08 → resolves YES
+    assert w.resolution == "yes"
+    assert ds.metas[0].threshold_usd == 78_039.08
+
+
+def test_t_prefix_market_in_markets_table_uses_table_values() -> None:
+    """When markets table has a T-prefix row, the loader uses it (not ticker parsing)."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    # Markets row uses a slightly different strike to prove the row wins.
+    _insert_market(
+        kalshi,
+        ticker=ticker, series="KXBTC",
+        strike_usd=90_001.0, close_time_ms=close_ms,
+    )
+
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000, 90,
+        prices=[90_000.0 + i * 50 for i in range(90)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    # Strike from markets row, not ticker.
+    assert ds.metas[0].threshold_usd == 90_001.0
+
+
+def test_t_prefix_without_markets_table_falls_back_to_ticker_parsing() -> None:
+    """Old T-prefix DBs (no markets table) still work — backward compat."""
+    kalshi = _open_kalshi_trades_db()  # NO markets table
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000, 90,
+        prices=[90_000.0 + i * 50 for i in range(90)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    # Strike from ticker parsing (90000.00).
+    assert ds.metas[0].threshold_usd == 90_000.00
+
+
+def test_t_prefix_with_empty_markets_table_falls_back_to_ticker_parsing() -> None:
+    """markets table exists but doesn't have this ticker → fallback path."""
+    kalshi = _open_kalshi_db_with_markets()  # table exists but empty
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance,
+        open_ms - 5 * 60_000, 90,
+        prices=[90_000.0 + i * 50 for i in range(90)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    assert ds.metas[0].threshold_usd == 90_000.00
+
+
+def test_kxbtc15m_skipped_when_not_in_markets_table() -> None:
+    """KXBTC15M ticker without markets row: loader can't recover strike → skip."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    close_ms = _at(2026, 5, 16, 12, 30)
+    open_ms = close_ms - 900_000
+    ticker = "KXBTC15M-26MAY161230-30"
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 120_000, price_cents=50,
+        )
+    _seed_binance(binance, open_ms - 5 * 60_000, 25)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 16, 12), _at(2026, 5, 16, 13),
+    )
+    assert ds.windows == ()
+
+
+def test_mixed_series_dataset_handles_both_window_sizes() -> None:
+    """A single DB containing both KXBTC and KXBTC15M markets yields windows
+    of the correct (different) lengths."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    # KXBTC15M: 12:30 close, 900s window
+    m15_close = _at(2026, 5, 16, 12, 30)
+    m15_open = m15_close - 900_000
+    m15_ticker = "KXBTC15M-26MAY161230-30"
+    _insert_market(
+        kalshi,
+        ticker=m15_ticker, series="KXBTC15M",
+        strike_usd=78_000.0, close_time_ms=m15_close,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=m15_ticker,
+            ts_ms=m15_open + (i + 1) * 120_000, price_cents=50,
+        )
+
+    # KXBTC T-prefix: 13:00 close, 3600s window (config default)
+    th_close = _at(2026, 5, 16, 13)
+    th_open = th_close - 3_600_000
+    th_ticker = "KXBTC-26MAY1613-T78000.00"
+    _insert_market(
+        kalshi,
+        ticker=th_ticker, series="KXBTC",
+        strike_usd=78_000.0, close_time_ms=th_close,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=th_ticker,
+            ts_ms=th_open + (i + 1) * 600_000, price_cents=50,
+        )
+
+    # Need Binance from (th_open-5min) to (th_close+5min) = ~70min.
+    _seed_binance(binance, th_open - 5 * 60_000, 70)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 16, 11), _at(2026, 5, 16, 14),
+    )
+    assert len(ds.windows) == 2
+    by_ticker = {w.market_ticker: w for w in ds.windows}
+    # 15M window is 900s, T-prefix window is 3600s
+    w15 = by_ticker[m15_ticker]
+    wth = by_ticker[th_ticker]
+    assert w15.window_close_at - w15.window_open_at == 900.0
+    assert wth.window_close_at - wth.window_open_at == 3600.0

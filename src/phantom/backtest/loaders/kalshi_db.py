@@ -1,4 +1,4 @@
-"""Real-Kalshi window generator (Sprint 4 Day 3).
+"""Real-Kalshi window generator (Sprint 4 Day 3; Day 8 pivot extends to KXBTC15M).
 
 Builds `BacktestWindow` instances from REAL Kalshi trade data (from the
 `backfill_kxbtc.py` cache) paired with real Binance BTC prices (from the
@@ -6,14 +6,25 @@ Sprint 3 Binance cache). Unlike Sprint 3's `hybrid.py` (which uses real
 BTC + a tanh-synth Kalshi book), this generator uses real Kalshi
 *trades* — observed market prices, not synthesized.
 
+Series support:
+  - **KXBTC T-prefix** (1-hour): strike and close-time recovered either
+    from the `markets` table (when populated by current backfill) or by
+    parsing the ticker string (backward compat for old T-prefix DBs that
+    predate the markets table).
+  - **KXBTC15M** (15-min): strike and close-time MUST come from the
+    `markets` table — the ticker doesn't encode them. The per-market
+    window is auto-set to 900s regardless of `config.window_seconds`.
+
 Caveat: the trades table records executed prices only, not orderbook
 bid/ask. This loader reconstructs `yes_bid_cents` / `yes_ask_cents` by
 widening each trade price by `±spread_cents/2`. The proper bid/ask
 loader from Sprint 1's `ParquetRecorder` is Sprint 4 Day 4 work.
 
-Resolution truth: derived from real Binance close vs ticker threshold
-(same as Sprint 3 hybrid). Sprint 5+ may switch to real Kalshi
-settlement once the `result` field is enumerated.
+Resolution truth: derived from real Binance close vs the per-market
+strike (same as Sprint 3 hybrid). Note: KXBTC15M actually settles on
+CF Benchmarks BRTI 1-min averages, not Binance BTC close — using
+Binance is a proxy; precise replay would require persisting the Kalshi
+`result` field to the markets table. Sprint 5+ may switch.
 """
 from __future__ import annotations
 
@@ -105,6 +116,46 @@ def datehour_to_close_ms(datehour: str) -> int | None:
         return None
 
 
+# -------------------- series-aware window seconds --------------------
+
+_KXBTC15M_WINDOW_SECONDS = 900   # 15 minutes
+
+
+def _window_seconds_for_series(series: str, default: int) -> int:
+    """Pick the natural window length for a Kalshi BTC series.
+
+    KXBTC15M is fixed at 900s by the series definition; KXBTC and any
+    other shape use the caller-provided default (`cfg.window_seconds`).
+    """
+    if series == "KXBTC15M":
+        return _KXBTC15M_WINDOW_SECONDS
+    return default
+
+
+# -------------------- markets index loader --------------------
+
+def _load_markets_index(
+    conn: duckdb.DuckDBPyConnection,
+) -> dict[str, tuple[str, float, int]]:
+    """Read the entire `markets` table into a `ticker -> (series, strike, close_ms)` dict.
+
+    Returns an empty dict if the table doesn't exist — e.g., a DuckDB
+    created by an older backfill before Sprint 4 Day 8's schema add.
+    The loader's fallback path then handles T-prefix tickers via the
+    legacy `parse_btc_threshold` + `datehour_to_close_ms` route.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT ticker, series, strike_usd, close_time_ms FROM markets",
+        ).fetchall()
+    except duckdb.CatalogException:
+        return {}
+    return {
+        str(r[0]): (str(r[1]), float(r[2]), int(r[3]))
+        for r in rows
+    }
+
+
 # -------------------- bid/ask reconstruction --------------------
 
 def _bid_ask_from_price(price: int, spread_cents: int) -> tuple[int, int]:
@@ -138,13 +189,14 @@ def generate_real_kalshi_windows(
     """Build BacktestWindows from real Kalshi trades + real Binance BTC.
 
     Iterates every distinct ticker in the Kalshi `trades` table whose
-    `close_ms` (decoded from the ticker name) falls within `[start_ms,
-    end_ms]`. For each:
+    close-time falls within `[start_ms, end_ms]`. For each:
 
-      1. Parse the ticker via `parse_btc_threshold` (T-prefix only;
-         B-prefix range markets skipped).
-      2. Decode the datehour to `window_close_ms`; `window_open_ms =
-         window_close_ms - config.window_seconds * 1000`.
+      1. Look up strike + close-time in the `markets` table. If present:
+         use those values; the series determines the natural window
+         length (900s for KXBTC15M, otherwise `config.window_seconds`).
+         If absent (old T-prefix DB without `markets` table): fall back
+         to parsing the ticker string via `parse_btc_threshold`.
+      2. `window_open_ms = window_close_ms - window_seconds * 1000`.
       3. Read trades for the ticker; if fewer than
          `min_trades_per_window`, skip.
       4. Build one `TickPoint` per trade with synthesized bid/ask
@@ -152,7 +204,7 @@ def generate_real_kalshi_windows(
       5. Read the Binance bar at `window_open_ms` for the
          `external_at_open` price.
       6. Read the Binance bar at `window_close_ms` for the resolution
-         truth (final BTC vs threshold).
+         truth (final BTC vs strike).
 
     Windows where Binance data is missing at open or close are skipped
     silently — same convention as Sprint 3's `hybrid.py`.
@@ -169,7 +221,7 @@ def generate_real_kalshi_windows(
             f"min_trades_per_window must be >=1, got {cfg.min_trades_per_window}"
         )
 
-    window_ms = cfg.window_seconds * 1000
+    markets_index = _load_markets_index(kalshi_conn)
 
     # Enumerate distinct tickers that have at least one trade in the range.
     ticker_rows = kalshi_conn.execute(
@@ -181,14 +233,25 @@ def generate_real_kalshi_windows(
     metas: list[RealKalshiWindowMeta] = []
 
     for (ticker,) in ticker_rows:
-        parsed = parse_btc_threshold(ticker)
-        if parsed is None:
-            continue
-        close_ms = datehour_to_close_ms(parsed.datehour)
-        if close_ms is None:
-            continue
+        info = markets_index.get(ticker)
+        if info is not None:
+            series, strike_usd, close_ms = info
+        else:
+            # Fallback: parse the ticker string (T-prefix only; KXBTC15M
+            # cannot be reconstructed from ticker alone).
+            parsed = parse_btc_threshold(ticker)
+            if parsed is None:
+                continue
+            close_ms_synth = datehour_to_close_ms(parsed.datehour)
+            if close_ms_synth is None:
+                continue
+            series = "KXBTC"
+            strike_usd = parsed.threshold_usd
+            close_ms = close_ms_synth
+
         if not (start_ms <= close_ms <= end_ms):
             continue
+        window_ms = _window_seconds_for_series(series, cfg.window_seconds) * 1000
         open_ms = close_ms - window_ms
 
         # Fetch this ticker's trades within the window. Some trades may be
@@ -249,7 +312,7 @@ def generate_real_kalshi_windows(
         initial_btc = initial.close_price
         final_btc = final.close_price
         resolution: Literal["yes", "no"] = (
-            "yes" if final_btc > parsed.threshold_usd else "no"
+            "yes" if final_btc > strike_usd else "no"
         )
 
         external = ExternalSnapshot(
@@ -273,7 +336,7 @@ def generate_real_kalshi_windows(
             market_ticker=ticker,
             window_open_ms=open_ms,
             window_close_ms=close_ms,
-            threshold_usd=parsed.threshold_usd,
+            threshold_usd=strike_usd,
             n_kalshi_trades=len(trade_rows),
             initial_btc=initial_btc,
             final_btc=final_btc,
