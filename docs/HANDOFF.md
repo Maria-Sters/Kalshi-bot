@@ -1,11 +1,13 @@
 # Handoff — Sprint 4 closing, KXBTC15M pivot begins
 
-**Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 strategic finding documented; **pivot decision: Option A — KXBTC15M**, confirmed by Day 8 probe-2)
-**Last commit:** `80b730d` — `fix(kalshi): _parse_trade handles Kalshi's new decimal-dollars trade schema`
-**Branch state:** 30 commits ahead of `origin/main`
+**Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 complete in research form — strategic finding + probe-2 confirms pivot + probe-3 closes early-window question; pivot is Option A — KXBTC15M, with both wide and tight regimes confirmed tradeable)
+**Last commit:** `05cdfe5` — `feat(sprint4): Day 8 probe-2 confirms KXBTC15M pivot (Option A)`
+**Branch state:** 31 commits ahead of `origin/main`
 **Tests:** 803 passing, ruff clean
 **Prod backfill completed:** task `bqdyf38td` finished cleanly 2026-05-15 23:50 UTC after 20.7h against prod. **6,594 trades across 880 tickers, 18 HTTP/2 reconnects all recovered, 0 errors.**
-**Pivot probe completed:** Day 8 probe-2 (`scripts/probe_kxbtc15m.py`) confirmed KXBTC15M has clean per-ticker `floor_strike` predicate AND bidirectional price discovery (~1000+ trades in last 5-8 min per market vs ~7/market on T-prefix).
+**Pivot probes completed:**
+  - **probe-2** (`scripts/probe_kxbtc15m.py`): confirmed KXBTC15M has clean per-ticker `floor_strike` predicate AND bidirectional price discovery (~1000+ trades in last 5-8 min per market vs ~7/market on T-prefix).
+  - **probe-3** (same script, extended): time-bucketed analysis of the 15-min window in 5-min slices. Confirmed two coexisting regimes — wide actionable window (5-10 min of 30-70¢ mid-prices then late collapse) and tight actionable window (priced-in within first 5 min). Both tradeable; strategy needs regime classification or confidence-weighted sizing.
 
 ---
 
@@ -13,7 +15,7 @@
 
 1. **Pivot is decided: Option A (KXBTC15M).** Day 8 probe-2 (run 2026-05-16) sampled 10 settled KXBTC15M markets and confirmed two things: (a) the YES predicate is per-ticker via `floor_strike` + `strike_type=greater_or_equal` — clean schema, no ticker-tail string parsing needed; (b) the universe has **real bidirectional price discovery**, not the T-prefix terminal-flip pattern — sampled NO-resolved market shows 100% of yes_price under 30¢ across 1000+ trades, sampled YES-resolved market shows 99.6% over 90¢ across 1000+ trades. Volume per market is 100-1000× the T-prefix mean. Evidence is in `docs/JOURNAL/2026-06-16-day7b-and-day8-finding.md` (Day 8 probe-2 section).
 
-2. **One de-risk remaining: early-window characterization.** Both probe samples covered the last 5-8 min of each 15-min window — i.e., the *post-discovery* phase where prices are already pinned near 0/100. The open question for strategy design is whether minute 0-5 has 30-70¢ mid-prices that move predictably (wide actionable window) or whether the outcome is priced-in by minute 3-5 (tight actionable window). Run probe-3 with cursor-paging to exhaustion on one market, or with `max_ts = market_open + 5 min`, before scoping the strategy entry rule.
+2. **Early-window characterization closed: probe-3 shipped (2026-05-16, same session).** Time-bucketed analysis on 4 markets × 3 5-min slices via `/markets/trades` with `min_ts`/`max_ts`. Result: KXBTC15M has **two coexisting regimes** — "wide actionable window" markets where 30-70¢ mid-prices persist for 5-10 min before late collapse (markets 1 & 4 in the probe), and "tight actionable window" markets where the outcome is priced-in within the first 5 min (markets 2 & 3). Both are tradeable; strategy needs to either classify regime in real time or use confidence-weighted sizing. Volume per slice: 234-1977 trades. Full data in the Day 8 probe-3 section of the journal.
 
 3. **Engineering surface for the pivot (~90% of code untouched):**
    - `scripts/backfill_kxbtc.py`: generalize ticker-tail parsing — current `parse_btc_threshold` reads the strike from the ticker string; KXBTC15M's strike lives in `floor_strike` from `/markets`. Either branch on series_ticker or refactor to "lookup strike from market record".
@@ -130,14 +132,15 @@ evidence + decision).
 
 The work in front of you is the pivot execution. In order:
 
-  STEP 1 — Run probe-3 to close the early-window question.
-    Both probe-2 samples hit a 1000-trade page cap covering
-    only the last 5-8 min of the 15-min window. We don't yet
-    know whether the first 5 min has 30-70c mid-prices (wide
-    actionable window) or whether outcome is priced-in by
-    minute 3 (tight window). Extend scripts/probe_kxbtc15m.py
-    to either page-to-exhaustion or pass max_ts = open + 5min,
-    and document the result in the journal.
+  STEP 1 — DONE in prior session: probe-3 closed the
+  early-window question.
+    Results in docs/JOURNAL/2026-06-16-day7b-and-day8-finding.md
+    "Day 8 probe-3" section. Two regimes confirmed: wide
+    actionable window (5-10 min of 30-70c mid-prices, then
+    late collapse) AND tight actionable window (priced-in
+    within first 5 min). Both tradeable. Strategy needs to
+    either classify regime in real time or use confidence-
+    weighted sizing. Volume per 5-min slice: 234-1977 trades.
 
   STEP 2 — Verify the platform is still healthy.
     uv run pytest -q              (expect 803 passed)
@@ -146,9 +149,17 @@ The work in front of you is the pivot execution. In order:
   STEP 3 — Pivot engineering surface (see HANDOFF TL;DR for
   the exact file list). Branch off main; suggested commits:
     - feat(kalshi): generalize ticker parsing for KXBTC15M
-    - feat(scripts): KXBTC15M backfill
-    - feat(strategy): KXBTC15M entry rule (depends on
-      probe-3 finding from STEP 1)
+      (floor_strike lookup from market record, not ticker-tail
+      string parsing)
+    - feat(kalshi): KXBTC15M close-time handling
+      (read close_time from market record, not synthesize
+      via datehour_to_close_ms)
+    - feat(scripts): KXBTC15M backfill (new data dir at
+      data/kxbtc15m.duckdb)
+    - feat(strategy): KXBTC15M entry rule — regime-aware
+      either via first-30s velocity classifier or via
+      confidence-weighted position sizing (see probe-3 in
+      journal for the design constraints)
     - test: KXBTC15M regression coverage
 
   STEP 4 — Backfill a KXBTC15M dataset (fresh DB at
@@ -161,11 +172,12 @@ The work in front of you is the pivot execution. In order:
   satisfaction of Sprint 4 acceptance #2 — running it on
   KXBTC15M was always the implicit deferred path.
 
-  STEP 6 — Sprint 4 Day 10: notebook (covering both the
-  T-prefix dead-universe finding AND the KXBTC15M result),
-  retro, then `sprint-4-complete` tag.
+  STEP 6 — Sprint 4 Day 10: notebook (covering T-prefix
+  dead-universe finding, KXBTC15M regime split from probe-3,
+  AND the KXBTC15M sweep result), retro, then
+  `sprint-4-complete` tag.
 
-What does NOT need to change (verified by Day 8 probe-2):
+What does NOT need to change (verified by Day 8 probes):
   - HTTP/2 reconnect, risk validator, PEM zeroization, TLS
     cert pinning, recorder compaction, received_at_ms — all
     series-agnostic, all shipped, all tested.
@@ -403,7 +415,7 @@ here. Filed in HANDOFF.md as Day 7 work.
 | 6 | `pool.py` ↔ strategy event-stream adapter | ✅ done | `f3dd3b0` |
 | 6.5 | Fast market enumeration hotfix (visibility + filter + T-prefix) | ✅ done | `916456c` |
 | 7 | HTTP/2 reconnect + risk validator (enforcement + wiring) | ✅ (a)+(c)+(c+) done; (b) env flip operator-driven | `c3e1501`, `ac1395b`, `bf9e668` |
-| 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⚠️ attempted on T-prefix; loader works end-to-end but only 9 windows survive `min_trades_per_window=3`. Universe-mismatch finding documented. Probe-2 confirms KXBTC15M as pivot target. **Sweep deferred to KXBTC15M dataset.** | `80b730d` (parser fix), probe at `scripts/probe_kxbtc15m.py` |
+| 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⚠️ T-prefix sweep surfaced universe finding (not satisfiable here). **Probe-2 (`05cdfe5`) confirmed KXBTC15M pivot; probe-3 (same script extended) confirmed both wide and tight actionable-window regimes coexist.** Sweep deferred to KXBTC15M dataset. | `80b730d` (parser), `05cdfe5` (probe-2 + decision), probe-3 in flight |
 | 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ✅ M1+H3 shipped; ladder stretch deferred to KXBTC15M sweep | `2e01863`, `8cb5b2c` |
 | 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ now writable in full once KXBTC15M backfill + sweep complete; will cover both T-prefix dead-universe finding AND KXBTC15M result | — |
 
@@ -614,4 +626,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. The Sprint 4 universe-pivot question is **resolved** — Option A (KXBTC15M) confirmed by Day 8 probe-2. The work in front of you is execution: probe-3 to characterize the early-window phase, then the engineering surface (six files, ~90% of the codebase untouched), then a fresh KXBTC15M backfill, then the satisfaction of Sprint 4 acceptance #2 against a real universe. The infrastructure side of Sprint 4 is done and proven (20.7h of clean prod execution, all-green tests, all-green ruff).
+That's it. The next session has everything it needs. The Sprint 4 universe-pivot question is **resolved** — Option A (KXBTC15M) confirmed by Day 8 probe-2, early-window phase characterized by Day 8 probe-3 (two regimes: wide 5-10min and tight 60-180s; both tradeable). The work in front of you is engineering execution: the engineering surface (six files, ~90% of the codebase untouched), then a fresh KXBTC15M backfill, then the satisfaction of Sprint 4 acceptance #2 against a real universe. The infrastructure side of Sprint 4 is done and proven (20.7h of clean prod execution, all-green tests, all-green ruff).

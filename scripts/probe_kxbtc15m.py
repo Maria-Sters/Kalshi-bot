@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import UTC, datetime
 from typing import Any
 
 from phantom.auth import KalshiSigner
@@ -181,7 +182,130 @@ async def main() -> int:
                 print(f"  earliest trade: {times[0]}", flush=True)
                 print(f"  latest trade:   {times[-1]}", flush=True)
 
-    return 0
+        # ============================================================
+        # Probe-3: early-window characterization
+        # ============================================================
+        # Probe-2 showed both NO and YES markets at extreme prices in
+        # the last 5-8 min. Probe-3 slices the 15-min window into three
+        # 5-min buckets (open+0..+300, +300..+600, +600..+900) using
+        # /markets/trades min_ts/max_ts (epoch seconds). If buckets 0
+        # and 1 show 30-70c mid-prices that bucket 2 doesn't, the
+        # universe has a wide actionable window. If all three buckets
+        # are bimodal at 0/100, the actionable window is the very
+        # earliest seconds of the market only.
+        print("\n=== Probe-3: time-bucketed price distribution ===",
+              flush=True)
+        analysis_markets = [
+            m for m in (first_no, first_yes) if m is not None
+        ]
+        # Add second-NO + second-YES for variety.
+        seen = {id(m) for m in analysis_markets}
+        for m in raw:
+            if id(m) in seen:
+                continue
+            if len(analysis_markets) >= 4:
+                break
+            r = str(m.get("result", "")).lower()
+            if r in ("yes", "no"):
+                analysis_markets.append(m)
+                seen.add(id(m))
+
+        for m in analysis_markets:
+            tk = m.get("ticker")
+            result = m.get("result")
+            close_iso = m.get("close_time")
+            if not (tk and close_iso):
+                continue
+            try:
+                close_dt = datetime.fromisoformat(
+                    close_iso.replace("Z", "+00:00")
+                ).astimezone(UTC)
+            except (TypeError, ValueError):
+                print(f"  {tk}: bad close_time {close_iso!r}, skipping",
+                      flush=True)
+                continue
+            close_s = int(close_dt.timestamp())
+            open_s = close_s - 900  # 15-min window
+            buckets = [
+                ("0-5min  (early)", open_s,       open_s + 300),
+                ("5-10min (mid)",   open_s + 300, open_s + 600),
+                ("10-15min (late)", open_s + 600, close_s),
+            ]
+            print(f"\n  ticker: {tk}  [resolved={result}]  "
+                  f"close={close_iso}", flush=True)
+            for label, mn, mx in buckets:
+                trades = await _fetch_all_in_range(rest, tk, mn, mx)
+                _print_bucket_summary(label, trades)
+        return 0
+
+
+async def _fetch_all_in_range(
+    rest: KalshiREST, ticker: str, min_ts: int, max_ts: int,
+) -> list[dict[str, Any]]:
+    """Page /markets/trades within [min_ts, max_ts] until exhaustion or cap."""
+    collected: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(20):  # cap at 20 pages * 100 = 2000 trades per bucket
+        params: dict[str, Any] = {
+            "ticker": ticker,
+            "limit": 100,
+            "min_ts": min_ts,
+            "max_ts": max_ts,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        data = await rest._request("GET", "/markets/trades", params=params)
+        trades = data.get("trades") if isinstance(data, dict) else None
+        if not isinstance(trades, list) or not trades:
+            break
+        collected.extend(trades)
+        cursor = data.get("cursor") if isinstance(data, dict) else None
+        if not cursor:
+            break
+    return collected
+
+
+def _print_bucket_summary(
+    label: str, trades: list[dict[str, Any]],
+) -> None:
+    n = len(trades)
+    if n == 0:
+        print(f"    {label}:  0 trades", flush=True)
+        return
+    yes_prices: list[float] = []
+    for t in trades:
+        v = t.get("yes_price_dollars")
+        if v is None:
+            v = t.get("yes_price")
+        if v is None:
+            continue
+        try:
+            yes_prices.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if not yes_prices:
+        print(f"    {label}:  {n} trades but no parseable prices",
+              flush=True)
+        return
+    norm = [p / 100 if p > 1.0 else p for p in yes_prices]
+    norm.sort()
+    p_min = norm[0]
+    p_max = norm[-1]
+    p_med = norm[len(norm) // 2]
+    # Coarse 5-bucket bins (0-20¢, 20-40¢, 40-60¢, 60-80¢, 80-100¢).
+    coarse = [0] * 5
+    for p in norm:
+        idx = min(int(p * 5), 4)
+        coarse[idx] += 1
+    pct = [c * 100 // n for c in coarse]
+    bars = "".join(f"|{c:>3d}" for c in coarse)
+    pcts = "".join(f"|{p:>3d}%" for p in pct)
+    print(
+        f"    {label}:  n={n:>4d}  "
+        f"min={p_min:0.3f} med={p_med:0.3f} max={p_max:0.3f}  "
+        f"bins(0-20/20-40/40-60/60-80/80-100¢): {bars}  pct: {pcts}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
