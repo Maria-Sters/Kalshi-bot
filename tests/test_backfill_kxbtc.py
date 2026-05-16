@@ -80,8 +80,107 @@ def test_open_duckdb_creates_schema(tmp_path: Path) -> None:
         names = {t[0] for t in tables}
         assert "trades" in names
         assert "backfill_progress" in names
+        assert "markets" in names  # Day 8 pivot: needed for KXBTC15M loader path
     finally:
         conn.close()
+
+
+def test_upsert_market_inserts_kxbtc15m_record(tmp_path: Path) -> None:
+    """KXBTC15M strike + close_time come from the market record, not the ticker."""
+    from phantom.strategy.tickers import KalshiBtcMarket
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        m = KalshiBtcMarket(
+            ticker="KXBTC15M-26MAY160830-30",
+            series="KXBTC15M",
+            strike_usd=78039.08,
+            close_time_ms=1778934600000,
+        )
+        bf.upsert_market(conn, m)
+        rows = conn.execute(
+            "SELECT ticker, series, strike_usd, close_time_ms FROM markets",
+        ).fetchall()
+        assert rows == [(
+            "KXBTC15M-26MAY160830-30",
+            "KXBTC15M",
+            78039.08,
+            1778934600000,
+        )]
+    finally:
+        conn.close()
+
+
+def test_upsert_market_is_idempotent(tmp_path: Path) -> None:
+    """Re-upserting the same ticker leaves a single row."""
+    from phantom.strategy.tickers import KalshiBtcMarket
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        m = KalshiBtcMarket(
+            ticker="KXBTC-26MAY1417-T90749.99",
+            series="KXBTC",
+            strike_usd=90749.99,
+            close_time_ms=1778778000000,
+        )
+        bf.upsert_market(conn, m)
+        bf.upsert_market(conn, m)
+        # Second upsert with updated strike (e.g., Kalshi corrects a value).
+        updated = KalshiBtcMarket(
+            ticker="KXBTC-26MAY1417-T90749.99",
+            series="KXBTC",
+            strike_usd=90750.00,
+            close_time_ms=1778778000000,
+        )
+        bf.upsert_market(conn, updated)
+        rows = conn.execute(
+            "SELECT strike_usd FROM markets WHERE ticker = ?",
+            ["KXBTC-26MAY1417-T90749.99"],
+        ).fetchall()
+        assert rows == [(90750.00,)]
+    finally:
+        conn.close()
+
+
+def test_candidate_to_record_round_trips_to_kalshi_btc_market() -> None:
+    """The synthetic dict bridge MarketCandidate <-> from_market_record works
+    for both KXBTC T-prefix (floor_strike=None) and KXBTC15M paths."""
+    from phantom.kalshi.discovery import MarketCandidate
+    from phantom.strategy.tickers import from_market_record
+
+    # T-prefix path: floor_strike absent on candidate, strike comes from ticker.
+    t_cand = MarketCandidate(
+        ticker="KXBTC-26MAY1417-T90749.99", status="settled",
+        volume=0, open_interest=0,
+        close_time="2026-05-14T17:00:00Z",
+    )
+    t_market = from_market_record(bf._candidate_to_record(t_cand))
+    assert t_market is not None
+    assert t_market.series == "KXBTC"
+    assert t_market.strike_usd == 90749.99
+
+    # KXBTC15M path: floor_strike on candidate, ticker tail is opaque.
+    m_cand = MarketCandidate(
+        ticker="KXBTC15M-26MAY160830-30", status="settled",
+        volume=0, open_interest=0,
+        close_time="2026-05-16T12:30:00Z",
+        floor_strike=78039.08,
+    )
+    m_market = from_market_record(bf._candidate_to_record(m_cand))
+    assert m_market is not None
+    assert m_market.series == "KXBTC15M"
+    assert m_market.strike_usd == 78039.08
+
+
+def test_candidate_to_record_rejects_kxbtc15m_without_floor_strike() -> None:
+    """A KXBTC15M candidate missing floor_strike is unstrategied."""
+    from phantom.kalshi.discovery import MarketCandidate
+    from phantom.strategy.tickers import from_market_record
+    cand = MarketCandidate(
+        ticker="KXBTC15M-26MAY160830-30", status="settled",
+        volume=0, open_interest=0,
+        close_time="2026-05-16T12:30:00Z",
+        # floor_strike defaults None
+    )
+    assert from_market_record(bf._candidate_to_record(cand)) is None
 
 
 def test_insert_trades_basic(tmp_path: Path) -> None:

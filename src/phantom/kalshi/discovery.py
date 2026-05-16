@@ -24,13 +24,19 @@ class NoActiveMarketsError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class MarketCandidate:
-    """A market returned by discovery, with the fields we care about for ranking."""
+    """A market returned by discovery, with the fields we care about for ranking.
+
+    `floor_strike` is the per-ticker strike value for KXBTC15M markets (the
+    captured prior-window BRTI anchor). KXBTC T-prefix markets encode their
+    strike in the ticker string itself and leave this field None.
+    """
 
     ticker: str
     status: str
     volume: int
     open_interest: int
     close_time: str
+    floor_strike: float | None = None
 
 
 def _candidate_from_dict(d: dict) -> MarketCandidate | None:
@@ -38,12 +44,19 @@ def _candidate_from_dict(d: dict) -> MarketCandidate | None:
     ticker = d.get("ticker")
     if not ticker:
         return None
+    raw_strike = d.get("floor_strike")
+    floor_strike: float | None
+    if isinstance(raw_strike, (int, float)) and raw_strike > 0:
+        floor_strike = float(raw_strike)
+    else:
+        floor_strike = None
     return MarketCandidate(
         ticker=str(ticker),
         status=str(d.get("status", "")),
         volume=int(d.get("volume", 0) or 0),
         open_interest=int(d.get("open_interest", 0) or 0),
         close_time=str(d.get("close_time", "")),
+        floor_strike=floor_strike,
     )
 
 

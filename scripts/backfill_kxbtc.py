@@ -1,20 +1,26 @@
-"""KXBTC historical backfill to DuckDB.
+"""KXBTC + KXBTC15M historical backfill to DuckDB.
 
-Pulls Kalshi trades for **every settled** market in the KXBTC series and
-persists them to a DuckDB table. Resumable: tracks per-ticker progress in
-a checkpoint table so reruns skip already-fetched ranges.
+Pulls Kalshi trades for **every settled** market in the configured BTC
+series and persists them to a DuckDB table. Resumable: tracks per-ticker
+progress in a checkpoint table so reruns skip already-fetched ranges.
+
+Series support (Sprint 4 Day 8 pivot):
+  - **KXBTC** (1-hour T-prefix): strike encoded in ticker tail.
+  - **KXBTC15M** (15-min directional): strike read from market record's
+    `floor_strike`; close_time from `close_time`. Both are persisted to
+    the `markets` table during enumeration.
 
 Sprint 4 Day 1-2 redesign: Sprint 1's original script enumerated
 `status="open"` markets only — currently-active, future-dated markets
-with no trade history. This rewrite uses `HistoricalMarketsRouter` to
-enumerate ALL settled KXBTC markets (recent + archived), then queries
+with no trade history. This script uses `HistoricalMarketsRouter` to
+enumerate ALL settled markets (recent + archived), then queries
 `/historical/trades` per ticker. The `[start, end]` date range filters
 markets by their `close_time`.
 
 Usage:
     uv run python scripts/backfill_kxbtc.py --months 6
     uv run python scripts/backfill_kxbtc.py --start 2025-11-01 --end 2026-05-01
-    uv run python scripts/backfill_kxbtc.py --db data/kxbtc.duckdb --series KXBTC
+    uv run python scripts/backfill_kxbtc.py --db data/kxbtc15m.duckdb --series KXBTC15M
 
 DuckDB schema:
     trades(
@@ -25,6 +31,12 @@ DuckDB schema:
         taker_side TEXT,
         PRIMARY KEY (ticker, ts_ms, price_cents, taker_side, count)
     )
+    markets(
+        ticker TEXT PRIMARY KEY,
+        series TEXT NOT NULL,           -- "KXBTC" or "KXBTC15M"
+        strike_usd DOUBLE NOT NULL,     -- threshold (T-prefix) or floor_strike (15M)
+        close_time_ms BIGINT NOT NULL   -- epoch ms
+    )
     backfill_progress(
         ticker TEXT PRIMARY KEY,
         last_fetched_ms BIGINT,
@@ -32,8 +44,9 @@ DuckDB schema:
     )
 
 The orchestration logic (market enumeration, date chunking, checkpoint
-reads/writes) is tested in tests/test_backfill_kxbtc.py against in-memory
-DuckDB + httpx.MockTransport. Live Kalshi API access is operator-driven.
+reads/writes, markets-table upsert) is tested in tests/test_backfill_kxbtc.py
+against in-memory DuckDB + httpx.MockTransport. Live Kalshi API access is
+operator-driven.
 """
 from __future__ import annotations
 
@@ -52,7 +65,7 @@ from phantom.kalshi.discovery import MarketCandidate
 from phantom.kalshi.historical import HistoricalMarketsRouter, HistoricalRouter, Trade
 from phantom.kalshi.rest import KalshiREST
 from phantom.logging import configure_logging, get_logger
-from phantom.strategy.tickers import parse_btc_threshold
+from phantom.strategy.tickers import KalshiBtcMarket, from_market_record
 
 log = get_logger(__name__)
 
@@ -72,6 +85,12 @@ CREATE TABLE IF NOT EXISTS backfill_progress (
     ticker TEXT PRIMARY KEY,
     last_fetched_ms BIGINT,
     fetched_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS markets (
+    ticker TEXT PRIMARY KEY,
+    series TEXT NOT NULL,
+    strike_usd DOUBLE NOT NULL,
+    close_time_ms BIGINT NOT NULL
 );
 """
 
@@ -110,6 +129,27 @@ def upsert_progress(
             fetched_at = NOW()
         """,
         [ticker, last_fetched_ms],
+    )
+
+
+def upsert_market(
+    conn: duckdb.DuckDBPyConnection, market: KalshiBtcMarket,
+) -> None:
+    """Insert or update the (ticker, series, strike, close_time) record.
+
+    The loader prefers this table over ticker-string parsing because
+    KXBTC15M strike + close_time cannot be derived from the ticker alone.
+    """
+    conn.execute(
+        """
+        INSERT INTO markets (ticker, series, strike_usd, close_time_ms)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (ticker) DO UPDATE SET
+            series = EXCLUDED.series,
+            strike_usd = EXCLUDED.strike_usd,
+            close_time_ms = EXCLUDED.close_time_ms
+        """,
+        [market.ticker, market.series, market.strike_usd, market.close_time_ms],
     )
 
 
@@ -228,6 +268,21 @@ def _within_range(
     return start_ms <= cm <= end_ms
 
 
+def _candidate_to_record(cand: MarketCandidate) -> dict[str, object]:
+    """Build a minimal dict shape consumable by `from_market_record`.
+
+    Bridges discovery's projected `MarketCandidate` back to the original
+    dict shape so the unified ticker/strike resolution in
+    `from_market_record` can be applied without re-fetching the full
+    market record.
+    """
+    return {
+        "ticker": cand.ticker,
+        "close_time": cand.close_time,
+        "floor_strike": cand.floor_strike,
+    }
+
+
 async def backfill_series(
     rest: KalshiREST,
     db_path: Path,
@@ -269,30 +324,38 @@ async def backfill_series(
         max_settled_ts=end_ms // 1000,
     )
     in_range = [c for c in all_candidates if _within_range(c, start_ms, end_ms)]
-    # KXBTC has the vast majority of its markets as B-prefix (range markets,
-    # ~99% — observed 4,033 T-prefix of 296,113 in-range markets). The Sprint 2+
-    # Type 1 strategy is T-prefix-only — the backtest loader filters B-prefix
-    # tickers out via `parse_btc_threshold` returning None. Skip them at the
-    # enumeration filter level so we don't waste API calls fetching trades
-    # we'll never use.
-    t_prefix = [c for c in in_range if parse_btc_threshold(c.ticker) is not None]
+    # Filter to BTC markets we can strategy-trade: KXBTC T-prefix (strike
+    # encoded in ticker) AND KXBTC15M (strike via floor_strike on the
+    # market record). B-prefix range markets and other non-BTC series
+    # return None from `from_market_record` and are skipped — Sprint 4
+    # Day 8 finding showed KXBTC T-prefix has poor pre-resolution micro-
+    # structure, so most live signal is expected to come from KXBTC15M.
+    parsed_markets: list[tuple[MarketCandidate, KalshiBtcMarket]] = []
+    for cand in in_range:
+        m = from_market_record(_candidate_to_record(cand))
+        if m is not None:
+            parsed_markets.append((cand, m))
     log.info(
         "backfill_start",
         series=series_ticker,
         all_settled=len(all_candidates),
         in_range=len(in_range),
-        t_prefix=len(t_prefix),
+        btc_markets=len(parsed_markets),
         start_ms=start_ms, end_ms=end_ms,
     )
 
     total_inserted = 0
-    for cand in t_prefix:
+    for cand, market in parsed_markets:
+        # Persist market metadata BEFORE fetching trades so a partial run
+        # still leaves the markets table consistent with whatever trades
+        # the loader can pair it with.
+        upsert_market(conn, market)
         n = await backfill_one_ticker(
             trades_router, conn, cand.ticker, start_ms, end_ms,
         )
         total_inserted += n
     conn.close()
-    log.info("backfill_done", inserted=total_inserted, markets=len(t_prefix))
+    log.info("backfill_done", inserted=total_inserted, markets=len(parsed_markets))
     return total_inserted
 
 

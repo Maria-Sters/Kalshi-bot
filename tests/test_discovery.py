@@ -69,6 +69,39 @@ def test_candidate_from_dict_coerces_zero_volume() -> None:
     assert c.volume == 0
 
 
+def test_candidate_from_dict_floor_strike_default_none() -> None:
+    """KXBTC T-prefix records have no floor_strike — field defaults None."""
+    c = _candidate_from_dict({"ticker": "X"})
+    assert c is not None
+    assert c.floor_strike is None
+
+
+def test_candidate_from_dict_floor_strike_from_kxbtc15m() -> None:
+    """KXBTC15M records expose floor_strike; populate from raw dict."""
+    c = _candidate_from_dict({
+        "ticker": "KXBTC15M-26MAY160830-30",
+        "floor_strike": 78039.08,
+        "close_time": "2026-05-16T12:30:00Z",
+    })
+    assert c is not None
+    assert c.floor_strike == 78039.08
+
+
+def test_candidate_from_dict_floor_strike_zero_and_negative_ignored() -> None:
+    """Defensive: zero or negative floor_strike means no usable strike."""
+    c_zero = _candidate_from_dict({"ticker": "X", "floor_strike": 0})
+    c_neg = _candidate_from_dict({"ticker": "X", "floor_strike": -5.0})
+    assert c_zero is not None and c_zero.floor_strike is None
+    assert c_neg is not None and c_neg.floor_strike is None
+
+
+def test_candidate_from_dict_floor_strike_non_numeric_ignored() -> None:
+    """Defensive: non-numeric floor_strike stays None rather than raising."""
+    c = _candidate_from_dict({"ticker": "X", "floor_strike": "not-a-number"})
+    assert c is not None
+    assert c.floor_strike is None
+
+
 # -------------------- list_active_markets --------------------
 
 async def test_list_active_filters_out_non_active_status(signer: KalshiSigner) -> None:
