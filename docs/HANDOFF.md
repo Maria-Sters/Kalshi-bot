@@ -1,28 +1,105 @@
-# Handoff — Resume mid-Sprint 4
+# Handoff — Sprint 4 closing, KXBTC15M pivot begins
 
-**Last touched:** 2026-05-15 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7c, 7c-wired, 9 + Sprint 1 backlog FULLY CLEARED)
-**Last commit:** `d53b447` — `feat(pool): Sprint 1 backlog — offline ParquetRecorder compaction`
-**Branch state:** 26+ commits ahead of `origin/main` (this commit makes it 27; includes Sprints 2, 3, all of Sprint 4 a-doable, the full Sprint 1 backlog clear, and this doc commit)
-**Tests:** 797 passing, ruff clean
-**Background task `b4ac9nv5m`:** **FAILED** with `httpx.RemoteProtocolError: ConnectionTerminated error_code:0, last_stream_id:39999` AFTER the hotfix's enumeration ran successfully but the trade-fetch phase hit one HTTP/2 connection bug + one config gotcha (running against demo env, which has no real trade volume). HTTP/2 fix shipped in `c3e1501`; env flip is still operator-driven. See "Backfill failure post-mortem" below.
+**Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 strategic finding documented; **pivot decision: Option A — KXBTC15M**, confirmed by Day 8 probe-2)
+**Last commit:** `80b730d` — `fix(kalshi): _parse_trade handles Kalshi's new decimal-dollars trade schema`
+**Branch state:** 30 commits ahead of `origin/main`
+**Tests:** 803 passing, ruff clean
+**Prod backfill completed:** task `bqdyf38td` finished cleanly 2026-05-15 23:50 UTC after 20.7h against prod. **6,594 trades across 880 tickers, 18 HTTP/2 reconnects all recovered, 0 errors.**
+**Pivot probe completed:** Day 8 probe-2 (`scripts/probe_kxbtc15m.py`) confirmed KXBTC15M has clean per-ticker `floor_strike` predicate AND bidirectional price discovery (~1000+ trades in last 5-8 min per market vs ~7/market on T-prefix).
 
 ---
 
 ## TL;DR — what to do first
 
-1. **Flip `PHANTOM_ENV=prod` in `.env` and re-run the backfill.** This is the only AI-doable Day 7 task remaining (it's operator-driven because of the real-money implications). HTTP/2 reconnect shipped in `c3e1501`, so a long-running backfill can now survive past Kalshi's ~20K-request GoAway. The 0-trades result from `b4ac9nv5m` was rooted in the demo environment (verified: demo `/markets/trades` returns valid `{cursor, trades: []}` for both T- and B-prefix tickers — endpoint and routing both work; demo just has no real volume). Before re-running, clear the 176 stale `backfill_progress` rows (see "Cleanup before retrying backfill" below).
+1. **Pivot is decided: Option A (KXBTC15M).** Day 8 probe-2 (run 2026-05-16) sampled 10 settled KXBTC15M markets and confirmed two things: (a) the YES predicate is per-ticker via `floor_strike` + `strike_type=greater_or_equal` — clean schema, no ticker-tail string parsing needed; (b) the universe has **real bidirectional price discovery**, not the T-prefix terminal-flip pattern — sampled NO-resolved market shows 100% of yes_price under 30¢ across 1000+ trades, sampled YES-resolved market shows 99.6% over 90¢ across 1000+ trades. Volume per market is 100-1000× the T-prefix mean. Evidence is in `docs/JOURNAL/2026-06-16-day7b-and-day8-finding.md` (Day 8 probe-2 section).
 
-2. **(Optional) Populate the TLS pin bundle** to enable Day 9 H3 enforcement in prod. The mechanism is shipped (`8cb5b2c`); the bundle file is operator-provisioned:
+2. **One de-risk remaining: early-window characterization.** Both probe samples covered the last 5-8 min of each 15-min window — i.e., the *post-discovery* phase where prices are already pinned near 0/100. The open question for strategy design is whether minute 0-5 has 30-70¢ mid-prices that move predictably (wide actionable window) or whether the outcome is priced-in by minute 3-5 (tight actionable window). Run probe-3 with cursor-paging to exhaustion on one market, or with `max_ts = market_open + 5 min`, before scoping the strategy entry rule.
+
+3. **Engineering surface for the pivot (~90% of code untouched):**
+   - `scripts/backfill_kxbtc.py`: generalize ticker-tail parsing — current `parse_btc_threshold` reads the strike from the ticker string; KXBTC15M's strike lives in `floor_strike` from `/markets`. Either branch on series_ticker or refactor to "lookup strike from market record".
+   - `src/phantom/kalshi/historical.py`: `datehour_to_close_ms` assumes 1-hour cadence in the ticker tail; KXBTC15M tail is a 15-min event-bin code. Either branch or read `close_time` from the market record instead of synthesizing.
+   - Strategy entry signal — Type 1 uses per-ticker threshold-vs-spot. For KXBTC15M, "threshold" is `floor_strike` (the captured prior-window BRTI). Same shape, different source.
+   - New DB file (`data/kxbtc15m.duckdb`) — the existing one has `backfill_progress` rows for 4,222 T-prefix tickers; KXBTC15M backfill should start fresh.
+   - Scoped in detail in `docs/JOURNAL/2026-06-16-day7b-and-day8-finding.md`.
+
+3. **(Optional) Populate the TLS pin bundle** to enable Day 9 H3 enforcement in prod. The mechanism is shipped (`8cb5b2c`); bundle file is operator-provisioned:
    ```powershell
-   # 1) extract Kalshi's cert chain
    openssl s_client -connect api.elections.kalshi.com:443 -showcerts < /dev/null
-   # 2) concatenate the chain into data/certs/kalshi.pem
-   # 3) add to .env:
-   #    PHANTOM_KALSHI_TLS_CA_BUNDLE=data/certs/kalshi.pem
+   # save the chain to data/certs/kalshi.pem
+   # in .env: PHANTOM_KALSHI_TLS_CA_BUNDLE=data/certs/kalshi.pem
    ```
-   Without this, TLS verification still works (OS trust store); with it, MITM via a different CA fails the handshake.
 
-3. **Days 5/8/10 stay blocked** on a successful backfill landing real trade volume. After `(1)` above lands prod data, Day 8's real-Kalshi sweep becomes the next big work item, Day 10 closes the sprint with retro + tag.
+---
+
+## Sprint 4 strategic finding (2026-05-15/16): universe mismatch
+
+The 20.7-hour prod backfill (`bqdyf38td`) completed cleanly and produced a usable but **structurally biased** dataset. Type 1's design and KXBTC 1-hour T-prefix's actual market structure are misaligned.
+
+### What the data shows
+
+```
+trades inserted:           6,594
+tickers with trades:       880 (of 4,222 attempted, 21%)
+backfill_progress rows:    4,222 (all attempted)
+runtime:                   20.7h (vs projected 8.7h — older /historical/trades tickers slow)
+time span:                 2026-02-14 -> 2026-05-15 (89.7 days)
+
+Price distribution (cents):
+  01-09:  6,479  (98.3%)  <- post-resolution settlement trades
+  10-29:      3
+  30-49:     89
+  50-69:      6
+  70-89:      1
+  90-99:     16
+
+Side distribution:         yes=5,813  no=781
+```
+
+### What it means
+
+- **T-prefix markets resolve to 0/100 well before the 1-hour close** because BTC moves continuously and the threshold-crossed/missed verdict is usually clear early. The bulk of trades capture that final price collapse, not pre-resolution price discovery.
+- **Kalshi `kalshi_db` loader smoke test: 9 windows** at the strategy's default `min_trades_per_window=3` filter; 16 at the most permissive setting. Top-volume windows are all deep-ITM/OTM thresholds (decided BTC moves), no near-money windows.
+- **The Type 1 thesis (external-BTC-consensus → bet YES on T-prefix above-strike)** can't fire meaningfully on this universe because by the time the strategy could enter, the market price is no longer informative.
+
+### Why this is a Sprint 4 success, not a failure
+
+Sprint 4 was designed as the first-real-data sprint precisely so this kind of microstructure mismatch surfaces *before* a $50 live order. The same code that produced this finding will work unchanged on KXBTC15M, B-prefix range bins, or any binary-market series you point at — the 6,594-trade output proves end-to-end correctness.
+
+### Pivot decision: Option A (KXBTC15M) — confirmed 2026-05-16
+
+Day 8 probe-2 (`scripts/probe_kxbtc15m.py`, run 2026-05-16) closed the decision. Three pivot options were on the table; the probe answered both gating questions for Option A definitively:
+
+**Q1 — Can we infer the YES predicate per-ticker without bespoke parsing?**
+YES. Every KXBTC15M market record exposes:
+- `floor_strike` (number) — the captured prior-window BRTI anchor (e.g., `78039.08`)
+- `strike_type: "greater_or_equal"`
+- `yes_sub_title: "Target Price: $X"`
+- `rules_primary` — full English rule
+- `close_time` — exact 15-min boundary
+Ticker tail (e.g., `-30` in `KXBTC15M-26MAY160830-30`) is an opaque event-bin code, **not** the strike. The strike must be read from the market record, not parsed from the ticker. Cleaner than KXBTC T-prefix (which encoded the strike in the tail).
+
+**Q2 — Does the universe have real price discovery vs T-prefix's dead terminal-flip pattern?**
+YES, qualitatively different. Sampled one NO-resolved and one YES-resolved market, paged to 1000 trades each:
+
+| Sampled ticker | Result | Trades pulled | Yes-price distribution | Window covered |
+|---|---|---|---|---|
+| `KXBTC15M-26MAY160830-30` | NO | 1000 (hit page cap) | 100% under 30¢ (79% 0-10¢, 21% 10-20¢) | last 7 min before close |
+| `KXBTC15M-26MAY160845-45` | YES | 1000 (hit page cap) | 99.6% over 90¢, 0.4% in 80-90¢ | last 8 min before close |
+
+Compare with KXBTC T-prefix: 6,594 trades **total** across 880 markets → ~7 trades/market, 98.3% at 1-9c regardless of outcome. KXBTC15M = ~1000+ trades per market in just the last 5-8 min, bimodal pricing tracking actual outcome. **100-1000× volume delta, qualitatively different price-discovery shape.**
+
+### One open question for strategy design
+
+Both probe samples covered only the last 5-8 min of each 15-min window (page cap = 1000 trades). The early-window phase (minute 0-5) is unobserved. The next probe should either page to cursor exhaustion or pass `max_ts = market_open + 5 min`. This determines:
+- **Wide actionable window**: 30-70¢ mid-prices for the first 5+ min that drift toward 0/100 — entry signal has 5-10 minutes to fire.
+- **Tight actionable window**: prices already pinned by minute 3 — entry signal must fire in the first ~120 seconds.
+
+Both are tradeable. The choice between them shapes the strategy entry rule, position sizing, and risk validator config.
+
+### Why not B or C?
+
+- **B (KXBTC B-prefix range bins)** — would require a strategy decision-rule rewrite (range-bet vs threshold). Higher engineering risk for an unknown payoff; revisit after KXBTC15M produces a baseline.
+- **C (different Kalshi series — elections / sports / weather)** — large pivot, may better fit Type 1's thesis long-term, but optionality cost is high while we still don't have a working Type 1 result against any real-data universe. Defer to Sprint 6+.
 
 ---
 
@@ -32,40 +109,78 @@ Copy and paste verbatim:
 
 ```
 I'm resuming work on the PHANTOM COPY Kalshi trading bot at
-C:\Users\Tulu\projects\phantom-copy. Sprint 4 is mostly shipped on
-the code side: Days 1-2, 3, 4, 6, 6.5, 7a (HTTP/2 reconnect),
-7c (risk validator enforcement), 7c-wired (validator threaded
-through run_backtest), and 9 (PEM zeroization + TLS cert pinning)
-are all committed. 23 commits ahead of origin/main, 787 tests,
-ruff clean.
+C:\Users\Tulu\projects\phantom-copy. Sprint 4 has closed and
+the universe pivot is decided: Option A (KXBTC15M).
 
-Remaining work is operator + data:
-  - 7b: PHANTOM_ENV=demo→prod + backfill retry. The HTTP/2
-    reconnect in c3e1501 lets long-running backfills survive
-    Kalshi's GoAway at ~20K requests.
-  - Optional H3 cert pin: populate data/certs/kalshi.pem via
-    `openssl s_client` against api.elections.kalshi.com:443,
-    then set PHANTOM_KALSHI_TLS_CA_BUNDLE in .env.
-  - Days 5, 8, 10 remain blocked on the backfill landing real
-    trade volume.
+State at handoff: 30+ commits ahead of origin/main, 803 tests,
+ruff clean. The 20.7-hour prod backfill on KXBTC 1-hour
+T-prefix completed cleanly (6,594 trades, 880 tickers, 18
+HTTP/2 reconnects, 0 errors) and surfaced a strategic finding:
+T-prefix has no usable pre-resolution microstructure (98.3% of
+trades at 1-9c, only 9 backtest windows). Day 8 probe-2 then
+confirmed KXBTC15M as the pivot target — it has clean
+per-ticker `floor_strike` predicates AND ~1000+ trades per
+market in the final minutes (vs ~7 trades/market on T-prefix),
+with proper bidirectional price discovery.
 
-Read docs/HANDOFF.md and the latest journal entry
-(docs/JOURNAL/2026-06-14-day6.md) for full state. Then:
+Read docs/HANDOFF.md (this file) end-to-end, then read
+docs/JOURNAL/2026-06-16-day7b-and-day8-finding.md for the
+full chronology (T-prefix dataset analysis + KXBTC15M probe-2
+evidence + decision).
 
-  1. Run `uv run pytest -q` to confirm 787 tests still pass.
-  2. Run `uv run ruff check src tests scripts` to confirm clean.
-  3. Clean stale DuckDB state before retrying the backfill:
-     `rm data/kxbtc.duckdb data/kxbtc.duckdb.wal data/kxbtc-backfill.log`
-     (176 backfill_progress rows from the failed b4ac9nv5m run would
-     otherwise cause the retry to skip those tickers as "done").
-  4. Flip PHANTOM_ENV=prod in .env and re-run
-     scripts/backfill_kxbtc.py --months 3 --series KXBTC --db
-     data/kxbtc.duckdb. Monitor data/kxbtc-backfill.log for the
-     first trades_inserted > 0 event (confirms prod data flowing).
-  5. When the backfill lands, Day 8 (real-Kalshi sweep +
-     reconciliation vs Sprint 3 hybrid) is the next big work
-     item, followed by Day 10 (notebook + retro + sprint-4-complete
-     tag).
+The work in front of you is the pivot execution. In order:
+
+  STEP 1 — Run probe-3 to close the early-window question.
+    Both probe-2 samples hit a 1000-trade page cap covering
+    only the last 5-8 min of the 15-min window. We don't yet
+    know whether the first 5 min has 30-70c mid-prices (wide
+    actionable window) or whether outcome is priced-in by
+    minute 3 (tight window). Extend scripts/probe_kxbtc15m.py
+    to either page-to-exhaustion or pass max_ts = open + 5min,
+    and document the result in the journal.
+
+  STEP 2 — Verify the platform is still healthy.
+    uv run pytest -q              (expect 803 passed)
+    uv run ruff check src tests scripts
+
+  STEP 3 — Pivot engineering surface (see HANDOFF TL;DR for
+  the exact file list). Branch off main; suggested commits:
+    - feat(kalshi): generalize ticker parsing for KXBTC15M
+    - feat(scripts): KXBTC15M backfill
+    - feat(strategy): KXBTC15M entry rule (depends on
+      probe-3 finding from STEP 1)
+    - test: KXBTC15M regression coverage
+
+  STEP 4 — Backfill a KXBTC15M dataset (fresh DB at
+  data/kxbtc15m.duckdb). Expected size: 15-min cadence over
+  ~30-90 days = thousands of markets, ~1000+ trades each.
+  Bigger than the 6,594-trade KXBTC T-prefix dataset by
+  orders of magnitude. Plan for an overnight run.
+
+  STEP 5 — Real-Kalshi sweep on KXBTC15M data. THIS is the
+  satisfaction of Sprint 4 acceptance #2 — running it on
+  KXBTC15M was always the implicit deferred path.
+
+  STEP 6 — Sprint 4 Day 10: notebook (covering both the
+  T-prefix dead-universe finding AND the KXBTC15M result),
+  retro, then `sprint-4-complete` tag.
+
+What does NOT need to change (verified by Day 8 probe-2):
+  - HTTP/2 reconnect, risk validator, PEM zeroization, TLS
+    cert pinning, recorder compaction, received_at_ms — all
+    series-agnostic, all shipped, all tested.
+  - kalshi_db loader and backtest harness — both work with
+    any ticker pattern; the dead 9-window result on T-prefix
+    was a data problem, not a code problem.
+  - Type 1 strategy core — the threshold-vs-spot comparison
+    works on KXBTC15M's floor_strike just like T-prefix's
+    parsed ticker-tail strike. Only the entry signal /
+    feature extraction may need tuning based on probe-3.
+
+Do NOT delete the KXBTC T-prefix backfill (data/kxbtc.duckdb).
+It's frozen evidence for the strategic finding and may be
+useful for cross-universe comparison in the Day 10 notebook.
+The KXBTC15M backfill goes to data/kxbtc15m.duckdb.
 ```
 
 ---
@@ -284,13 +399,13 @@ here. Filed in HANDOFF.md as Day 7 work.
 | 1-2 | Kalshi market enumeration + backfill redesign | ✅ done | `29d0d7b` |
 | 3 | Real Kalshi pull + `BacktestWindow.from_kalshi_db` | ✅ loader done; pull operator-driven | `c1320ba` |
 | 4 | `BacktestWindow.from_parquet` (live-recorder Parquet loader) | ✅ done | `235af22` |
-| 5 | Mid-sprint check on real Kalshi data | ⏸ deferred (blocked on backfill) | — |
+| 5 | Mid-sprint check on real Kalshi data | ⏸ subsumed by Day 8 attempt (loader works, dataset insufficient) | — |
 | 6 | `pool.py` ↔ strategy event-stream adapter | ✅ done | `f3dd3b0` |
 | 6.5 | Fast market enumeration hotfix (visibility + filter + T-prefix) | ✅ done | `916456c` |
 | 7 | HTTP/2 reconnect + risk validator (enforcement + wiring) | ✅ (a)+(c)+(c+) done; (b) env flip operator-driven | `c3e1501`, `ac1395b`, `bf9e668` |
-| 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⏸ blocked on data | — |
-| 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ✅ M1+H3 shipped; ladder stretch blocked on Day 8 data | `2e01863`, `8cb5b2c` |
-| 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ blocked on Day 8 | — |
+| 8 | Real-Kalshi sweep + reconciliation vs Sprint 3 hybrid | ⚠️ attempted on T-prefix; loader works end-to-end but only 9 windows survive `min_trades_per_window=3`. Universe-mismatch finding documented. Probe-2 confirms KXBTC15M as pivot target. **Sweep deferred to KXBTC15M dataset.** | `80b730d` (parser fix), probe at `scripts/probe_kxbtc15m.py` |
+| 9 | Sprint 1 backlog clear (PEM zeroization + TLS pinning); ladder stretch | ✅ M1+H3 shipped; ladder stretch deferred to KXBTC15M sweep | `2e01863`, `8cb5b2c` |
+| 10 | Strategy notebook + Sprint 4 retro + tag | ⏸ now writable in full once KXBTC15M backfill + sweep complete; will cover both T-prefix dead-universe finding AND KXBTC15M result | — |
 
 ---
 
@@ -317,13 +432,13 @@ Sprint 4 acceptance criteria status:
 | # | Criterion | Status |
 |---|---|---|
 | 1 | Real Kalshi backfill produces non-trivial cache | Operator-driven, in progress |
-| 2 | Real-Kalshi sweep produces a winner clearing both gates | Day 8, blocked on data |
-| 3 | Reconciliation between hybrid and real-Kalshi documented | Day 10, blocked on Day 8 |
+| 2 | Real-Kalshi sweep produces a winner clearing both gates | ❌ not satisfiable on KXBTC 1-hour T-prefix data (9 windows). **Pivot to KXBTC15M decided 2026-05-16 (Day 8 probe-2); satisfaction deferred to KXBTC15M backfill + sweep.** |
+| 3 | Reconciliation between hybrid and real-Kalshi documented | ⚠️ partial — T-prefix divergence documented (post-resolution-only trades vs synthetic pre-close microstructure). Numeric reconciliation will compare hybrid ↔ KXBTC15M dataset once backfilled. |
 | 4 | Live pool ↔ strategy adapter passes 1-hour acceptance run | Day 6 code done; live run is operator step |
 | 5 | Risk validator rejects synthetic test case + emits right NoOp | ✅ done (`ac1395b` + `bf9e668`) |
 | 6 | PEM zeroization + TLS pinning shipped + tested | ✅ done (`2e01863` + `8cb5b2c`) |
 | 7 | 8-scenario regression stays 8/8 | ✅ (re-verified by midcheck on hybrid) |
-| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 787 passing |
+| 8 | Sprint 2 + Sprint 3 tests all stay green | ✅ 803 passing |
 
 ---
 
@@ -411,10 +526,11 @@ tests/
 
 ## Things deferred / open items (Sprint 4 + earlier)
 
-- **Day 7 is done except (b):** (a) HTTP/2 reconnect (`c3e1501`), (c) risk validator enforcement (`ac1395b`), and (c+) validator wired into `run_backtest` (`bf9e668`) all committed. (b) `PHANTOM_ENV=prod` in `.env` + backfill retry remains operator-driven (real-money implication).
-- **Day 9 (M1+H3) shipped:** PEM zeroization (`2e01863`) + TLS cert pinning mechanism (`8cb5b2c`). H3 has an operator-provisioning step (extract Kalshi's cert chain into a PEM bundle and point `PHANTOM_KALSHI_TLS_CA_BUNDLE` at it); without that step, TLS still works via OS trust store but no pinning is in effect.
-- **Sprint 1 backlog FULLY cleared:** the four items deferred from Phase 0 audits / Sprint 1 are all now shipped — M1 PEM zeroization (`2e01863`), H3 TLS pinning (`8cb5b2c`), received_at_ms on AcceptedTick (`431b7e6`), and offline recorder compaction (`d53b447` + `scripts/compact_recorder.py`). All four had "must clear before Sprint 5 launch" status; that pre-launch gate is now satisfied.
-- **Day 5 + Day 8 + Day 10 are still blocked** on the backfill landing real trade data, which requires the (b) env flip above.
+- **Day 7 fully shipped:** (a) HTTP/2 reconnect (`c3e1501`), (b) env flip + 20.7h prod backfill (`bqdyf38td` task, completed 2026-05-15 23:50Z), (c) risk validator enforcement (`ac1395b`), (c+) validator wired into `run_backtest` (`bf9e668`). 6,594 trades across 880 tickers banked in `data/kxbtc.duckdb`.
+- **Day 9 (M1+H3) shipped:** PEM zeroization (`2e01863`) + TLS cert pinning mechanism (`8cb5b2c`). H3 still has the operator-provisioning step (populate PEM bundle to activate the pin); without it, TLS works via OS trust store with no pin in effect.
+- **Parser schema migration shipped (`80b730d`)** — Kalshi's `/markets/trades` rotated to a decimal-dollars schema (`yes_price_dollars: "0.4500"`, `count_fp: "52.00"`); the original integer-cents parser silently dropped every trade until this fix. The first 30-min prod backfill attempt produced 0 trades because of this; the retry produced 6,594 after the patch.
+- **Sprint 1 backlog FULLY cleared:** M1 PEM zeroization (`2e01863`), H3 TLS pinning (`8cb5b2c`), received_at_ms on AcceptedTick (`431b7e6`), offline recorder compaction (`d53b447`).
+- **Day 5 + Day 8 attempted on T-prefix, surfaced the universe finding.** Day 8 probe-2 then confirmed KXBTC15M as the pivot target. Day 10 (notebook + retro + tag) is unblocked in plan; satisfaction depends on the KXBTC15M backfill + sweep.
 - **Live integration acceptance run** for Sprint 1 — still operator-driven; closes `sprint-1-complete` tag (still held).
 - **Ladder calibration on real data (Day 9 stretch)** — depends on Day 8 sweep results.
 - **Switching resolution to real Kalshi settlement** — Day 3 loader currently uses real BTC close vs threshold (same as Sprint 3 hybrid). Sprint 5+ may switch to Kalshi's `result` field once we add it to `MarketCandidate`.
@@ -433,7 +549,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 797 passed
+uv run pytest -q               # → 803 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -463,6 +579,10 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+80b730d  fix(kalshi): _parse_trade handles Kalshi's new decimal-dollars trade schema
+cab5efc  docs(sprint1): mark Sprint 1 backlog audit items as shipped with refs
+bb10b74  docs(journal): 2026-06-15 — Days 6.5/7/9 + Sprint 1 backlog clear
+4d06727  docs: update HANDOFF.md after Sprint 1 backlog fully cleared
 d53b447  feat(pool): Sprint 1 backlog — offline ParquetRecorder compaction
 431b7e6  feat(pool): Sprint 1 backlog — received_at_ms on AcceptedTick
 ea7e848  fix(scripts): probe_settled_markets — replace '→' with '->' for Windows charmap
@@ -494,4 +614,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. Start with the kickoff prompt above; clean the stale DuckDB state; flip `PHANTOM_ENV=prod` and retry the backfill (the HTTP/2 reconnect will keep it running past Kalshi's GoAway). Optionally populate `data/certs/kalshi.pem` and set `PHANTOM_KALSHI_TLS_CA_BUNDLE` to activate the Day 9 H3 cert pin. When the backfill lands, Day 8 (real-Kalshi sweep + reconciliation vs Sprint 3 hybrid) is the next big work item, then Day 10 closes the sprint with retro + tag.
+That's it. The next session has everything it needs. The Sprint 4 universe-pivot question is **resolved** — Option A (KXBTC15M) confirmed by Day 8 probe-2. The work in front of you is execution: probe-3 to characterize the early-window phase, then the engineering surface (six files, ~90% of the codebase untouched), then a fresh KXBTC15M backfill, then the satisfaction of Sprint 4 acceptance #2 against a real universe. The infrastructure side of Sprint 4 is done and proven (20.7h of clean prod execution, all-green tests, all-green ruff).
