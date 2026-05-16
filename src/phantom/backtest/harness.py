@@ -54,6 +54,14 @@ class BacktestWindow:
     `resolution` is the ground truth at close: "yes" or "no". For
     unresolved markets (rare in backtests), use "unresolved" and the
     harness will not attempt to realize PnL.
+
+    `strike_usd` (Sprint 4 Day 8) is the per-market strike, exposed to
+    the strategy via `MarketView.strike_usd`. KXBTC T-prefix can recover
+    this from the ticker string via `parse_btc_threshold`; KXBTC15M
+    cannot (strike lives in `floor_strike` on the Kalshi market record).
+    Loaders that have the strike available should populate this field;
+    when None, strategies fall back to ticker-string parsing for
+    backward compatibility with the T-prefix path.
     """
     market_ticker: str
     window_open_at: float
@@ -61,6 +69,7 @@ class BacktestWindow:
     ticks: tuple[TickPoint, ...]
     external_at_open: ExternalSnapshot
     resolution: Literal["yes", "no", "unresolved"]
+    strike_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +132,7 @@ def _view(
         recent_kalshi_ticks=(),
         external=window.external_at_open,
         position=position,
+        strike_usd=window.strike_usd,
     )
 
 

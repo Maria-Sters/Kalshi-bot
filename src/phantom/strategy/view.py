@@ -65,6 +65,14 @@ class MarketView:
 
     Built afresh by the runner per `Strategy.on_event` call. The strategy
     must treat this as the entire universe — no reaching past it.
+
+    `strike_usd` (Sprint 4 Day 8) is the per-market strike threshold in
+    USD. Populated by the loader/runner from authoritative source
+    (Kalshi `floor_strike` on the market record, or ticker-string
+    parsing for KXBTC T-prefix). When None, strategies should fall back
+    to whatever ticker-parsing mechanism they have — KXBTC T-prefix can
+    self-recover via `parse_btc_threshold(market_ticker)`; KXBTC15M
+    cannot and depends on this field being populated.
     """
     market_ticker: str
     yes_bid_cents: int | None
@@ -75,6 +83,7 @@ class MarketView:
     recent_kalshi_ticks: tuple[TickSummary, ...]
     external: ExternalSnapshot
     position: PositionView | None       # None if no open position
+    strike_usd: float | None = None
 
     @property
     def mid_cents(self) -> int | None:

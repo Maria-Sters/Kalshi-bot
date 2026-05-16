@@ -330,6 +330,7 @@ def generate_real_kalshi_windows(
             ticks=tuple(ticks),
             external_at_open=external,
             resolution=resolution,
+            strike_usd=strike_usd,
         ))
         metas.append(RealKalshiWindowMeta(
             window_index=len(windows) - 1,

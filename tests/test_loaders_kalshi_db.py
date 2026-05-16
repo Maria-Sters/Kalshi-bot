@@ -577,6 +577,10 @@ def test_kxbtc15m_market_produces_window_via_markets_table() -> None:
     # final_btc=78120, strike=78039.08 → resolves YES
     assert w.resolution == "yes"
     assert ds.metas[0].threshold_usd == 78_039.08
+    # Sprint 4 Day 8: BacktestWindow.strike_usd must be populated so the
+    # strategy can read it via MarketView.strike_usd (KXBTC15M tickers
+    # can't be parsed for strike).
+    assert w.strike_usd == 78_039.08
 
 
 def test_t_prefix_market_in_markets_table_uses_table_values() -> None:

@@ -149,10 +149,19 @@ class Type1BtcWindowOpen:
     # ---- entry decision ----
 
     def _on_window_open(self, view: MarketView) -> tuple[Action, ...]:
-        # 1. Ticker parse
-        parsed = parse_btc_threshold(view.market_ticker)
-        if parsed is None:
-            return self._skip("unparseable_ticker", view.market_ticker)
+        # 1. Resolve strike. Prefer view.strike_usd (populated by the
+        # loader/runner from authoritative source — required for KXBTC15M
+        # since its strike isn't in the ticker string). Fall back to
+        # parse_btc_threshold(ticker) for KXBTC T-prefix backward compat
+        # and for older test fixtures that don't set strike_usd.
+        strike_usd: float | None = view.strike_usd
+        if strike_usd is None:
+            parsed = parse_btc_threshold(view.market_ticker)
+            if parsed is None:
+                return self._skip("unparseable_ticker", view.market_ticker)
+            strike_usd = parsed.threshold_usd
+        if strike_usd <= 0:
+            return self._skip("invalid_strike", f"strike_usd={strike_usd}")
 
         # 2. External health
         if not view.external.healthy:
@@ -160,7 +169,7 @@ class Type1BtcWindowOpen:
 
         # 3. Margin
         ext = view.external.price
-        margin_pct = (ext - parsed.threshold_usd) / parsed.threshold_usd
+        margin_pct = (ext - strike_usd) / strike_usd
         if abs(margin_pct) < self._min_margin:
             return self._skip(
                 "external_too_close_to_threshold",

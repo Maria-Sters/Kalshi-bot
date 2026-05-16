@@ -32,6 +32,7 @@ def _view(
     external_healthy: bool = True,
     position: PositionView | None = None,
     ticker: str = TICKER,
+    strike_usd: float | None = None,
 ) -> MarketView:
     return MarketView(
         market_ticker=ticker,
@@ -46,6 +47,7 @@ def _view(
             disagreement_bps=0, healthy=external_healthy,
         ),
         position=position,
+        strike_usd=strike_usd,
     )
 
 
@@ -88,6 +90,7 @@ def test_btc_well_below_threshold_enters_no() -> None:
 # -------------------- entry gates (skips) --------------------
 
 def test_skip_when_ticker_unparseable() -> None:
+    """Unparseable ticker + no view.strike_usd → skip with unparseable_ticker."""
     strat = Type1BtcWindowOpen()
     view = _view(ticker="NOT-A-BTC-TICKER")
     actions = strat.on_event(WindowOpen(
@@ -98,6 +101,94 @@ def test_skip_when_ticker_unparseable() -> None:
     assert "unparseable_ticker" in actions[0].reason
     assert strat.skip_count == 1
     assert strat.decision_count == 0
+
+
+# -------------------- Sprint 4 Day 8: strike via view.strike_usd ----------
+
+def test_kxbtc15m_ticker_with_strike_in_view_enters_yes() -> None:
+    """KXBTC15M tickers can't be parsed for strike — must read from view.strike_usd.
+
+    With external BTC well above the view-provided strike, Type 1 enters YES.
+    """
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view(
+        ticker="KXBTC15M-26MAY160830-30",  # unparseable for strike
+        strike_usd=78_000.0,                # provided via view
+        yes_bid=50, yes_ask=51,
+        external_price=82_000.0,            # +5.13% margin -> YES
+    )
+    actions = strat.on_event(WindowOpen(
+        market_ticker="KXBTC15M-26MAY160830-30",
+        window_open_at=0.0, window_close_at=900.0,
+    ), view)
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.side == "yes"
+    assert a.price_cents == 51
+    assert strat.decision_count == 1
+
+
+def test_kxbtc15m_ticker_with_strike_in_view_enters_no() -> None:
+    """KXBTC15M ticker + below-strike external → NO entry via view.strike_usd."""
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view(
+        ticker="KXBTC15M-26MAY160830-30",
+        strike_usd=78_000.0,
+        yes_bid=50, yes_ask=51,
+        external_price=74_000.0,            # -5.13% margin -> NO
+    )
+    actions = strat.on_event(WindowOpen(
+        market_ticker="KXBTC15M-26MAY160830-30",
+        window_open_at=0.0, window_close_at=900.0,
+    ), view)
+    assert len(actions) == 1
+    a = actions[0]
+    assert isinstance(a, EnterLimit)
+    assert a.side == "no"
+    # NO ask = 100 - yes_bid = 50
+    assert a.price_cents == 50
+
+
+def test_view_strike_usd_takes_priority_over_ticker_parsing() -> None:
+    """When BOTH the ticker is parseable AND view.strike_usd is set, the view wins.
+
+    Lets the loader override the ticker-encoded strike if the market record
+    has a more authoritative value (rare but possible).
+    """
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    # Ticker says $90,000, but view says $85,000. External at $90k is +5.88%
+    # above the view strike (a real margin) — would have been 0% vs ticker.
+    view = _view(
+        ticker=TICKER,           # parseable, says 90000
+        strike_usd=85_000.0,     # view says 85000 — should win
+        yes_bid=50, yes_ask=51,
+        external_price=90_000.0,
+    )
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    a = actions[0]
+    # If view had been ignored, margin = 0% < 0.5% min → would have skipped.
+    # Entry firing proves view.strike_usd took priority.
+    assert isinstance(a, EnterLimit)
+    assert a.side == "yes"
+
+
+def test_invalid_strike_in_view_skipped() -> None:
+    """A non-positive strike_usd should be defensive-rejected."""
+    strat = Type1BtcWindowOpen()
+    view = _view(
+        ticker="KXBTC15M-26MAY160830-30",
+        strike_usd=0.0,
+        external_price=80_000.0,
+    )
+    actions = strat.on_event(WindowOpen(
+        market_ticker="KXBTC15M-26MAY160830-30",
+        window_open_at=0.0, window_close_at=900.0,
+    ), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], NoOp)
+    assert "invalid_strike" in actions[0].reason
 
 
 def test_skip_when_external_unhealthy() -> None:
