@@ -1,4 +1,6 @@
-# Handoff — Sprint 4 closing, KXBTC15M pivot begins
+# Handoff — Sprint 4 CLOSED, Sprint 5 begins
+
+> **Sprint 4 retrospective is the authoritative close-out**: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md). It captures the universe-pivot decision, what shipped, metrics, day-by-day arc, acceptance grade, what went well / wrong, and the open items carrying into Sprint 5. This HANDOFF preserves the in-flight resume context that drove the sprint to close; the retro is the synthesis.
 
 **Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 complete in research form; KXBTC15M pivot **engineering surface shipped + 14-day production backfill complete** — 1.2M trades across 1,317 markets banked in `data/kxbtc15m.duckdb`)
 **Last commit:** `9a03137` — `feat(strategy): regime guard - forbidden_utc_hours skips known-bleed cohorts inline`

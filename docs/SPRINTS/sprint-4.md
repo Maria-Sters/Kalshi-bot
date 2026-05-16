@@ -1,5 +1,7 @@
 # Sprint 4 — Real Kalshi Reconciliation & Dry-Run Readiness
 
+> **STATUS: ✅ CLOSED 2026-05-16.** Sprint 4 acceptance #2 satisfied (strict reading) on real Kalshi data via a Day 8 universe pivot to **KXBTC15M**. Full close-out + lessons learned in [`docs/RETROS/sprint-4.md`](../RETROS/sprint-4.md). Tagged as `sprint-4-complete`. This file is preserved as the planning record; outcome lives in the retro.
+
 **Started:** 2026-06-11 (Day 1, planned)
 **Length:** 10 working days
 **Goal:** Replace the hybrid (real BTC + synth Kalshi book) backtest with **real Kalshi orderbook data**; reconcile against the Sprint 3 hybrid winner; wire the Sprint 1 live pool into the Sprint 2 strategy event stream; clear the security backlog. By end of Sprint 4, the system is dry-run-ready on demo; Sprint 5 is the first $50 live launch.
