@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from phantom.backtest.cohorts import Cohort, split_by_hour_of_day
@@ -32,13 +32,22 @@ from phantom.strategy.type1_btc_open import Type1BtcWindowOpen
 
 @dataclass(frozen=True, slots=True)
 class SweepConfig:
-    """One point in the Type 1 parameter space."""
+    """One point in the Type 1 parameter space.
+
+    `forbidden_utc_hours` (Sprint 4 Day 8 Step 6) is the inline regime
+    guard: a set of UTC hour-of-day values (0..23) the strategy skips at
+    `_on_window_open`. Typically held constant across a grid — set
+    globally on the sweep config to suppress entries in known-bleed
+    cohorts surfaced by a prior cohort-gate run on train data. Empty by
+    default; the cohort gate still runs post-hoc regardless.
+    """
     min_external_margin_pct: float = 0.005
     max_spread_cents: int = 10
     max_entry_price_cents: int = 85
     target_exit_cents: int = 100
     confidence_slope: float = 10.0
     confidence_cap: float = 0.95
+    forbidden_utc_hours: frozenset[int] = field(default_factory=frozenset)
 
     def make_strategy(self) -> Type1BtcWindowOpen:
         """Mint a Type1BtcWindowOpen with this config's parameters."""
@@ -49,6 +58,7 @@ class SweepConfig:
             target_exit_cents=self.target_exit_cents,
             confidence_slope=self.confidence_slope,
             confidence_cap=self.confidence_cap,
+            forbidden_utc_hours=self.forbidden_utc_hours or None,
         )
 
 

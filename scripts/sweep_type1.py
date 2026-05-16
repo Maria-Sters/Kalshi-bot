@@ -37,6 +37,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import itertools
 import sys
 from datetime import UTC, datetime
@@ -55,6 +56,29 @@ from phantom.backtest import (
     rank_by,
     run_full_pipeline,
 )
+
+
+def _parse_forbidden_hours(raw: str | None) -> frozenset[int]:
+    """Parse `--forbidden-utc-hours` value into a validated set of 0..23 ints."""
+    if not raw:
+        return frozenset()
+    out: set[int] = set()
+    for piece in raw.split(","):
+        token = piece.strip()
+        if not token:
+            continue
+        try:
+            h = int(token)
+        except ValueError as exc:
+            raise SystemExit(
+                f"ERROR: --forbidden-utc-hours: '{token}' is not an integer"
+            ) from exc
+        if not 0 <= h <= 23:
+            raise SystemExit(
+                f"ERROR: --forbidden-utc-hours: {h} is not in 0..23"
+            )
+        out.add(h)
+    return frozenset(out)
 
 
 def _build_grid(name: str) -> list[SweepConfig]:
@@ -240,6 +264,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-cohort-trades", type=int, default=3,
                    help="Floor for what counts as an eligible cohort "
                         "when --worst-cohort-floor is set (default 3)")
+    p.add_argument("--forbidden-utc-hours", default=None,
+                   help="Comma-separated UTC hours (0..23) the strategy must "
+                        "skip at window-open. Used to apply a regime guard "
+                        "learned from a prior cohort-gate run on train data. "
+                        "Example: --forbidden-utc-hours 14,21 (Sprint 4 Day 8 "
+                        "Step 6). Applied uniformly across the entire grid.")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -290,6 +320,14 @@ def main(argv: list[str] | None = None) -> int:
         n_windows = len(windows)
 
     grid = _build_grid(args.grid)
+    forbidden_hours = _parse_forbidden_hours(args.forbidden_utc_hours)
+    if forbidden_hours:
+        grid = [
+            dataclasses.replace(cfg, forbidden_utc_hours=forbidden_hours)
+            for cfg in grid
+        ]
+        hours_str = ",".join(f"{h:02d}" for h in sorted(forbidden_hours))
+        print(f"Regime guard: skipping entries at UTC hour(s) {{{hours_str}}}")
     print(f"Sweeping {len(grid)} configs over {n_windows} windows...")
     report = run_full_pipeline(
         grid, windows,

@@ -33,6 +33,7 @@ def _view(
     position: PositionView | None = None,
     ticker: str = TICKER,
     strike_usd: float | None = None,
+    now: float = 0.0,
 ) -> MarketView:
     return MarketView(
         market_ticker=ticker,
@@ -40,7 +41,7 @@ def _view(
         yes_ask_cents=yes_ask,
         window_open_at=0.0,
         window_close_at=3600.0,
-        now=0.0,
+        now=now,
         recent_kalshi_ticks=(),
         external=ExternalSnapshot(
             price=external_price, ts=0.0, recent_prices=(),
@@ -547,3 +548,105 @@ def test_ladder_sum_of_leg_counts_equals_fill_count() -> None:
         assert sum(e.count for e in enters) == fill_count, (
             f"fill_count={fill_count} legs={[(e.price_cents, e.count) for e in enters]}"
         )
+
+
+# -------------------- Sprint 4 Day 8 Step 6: regime guard ---------------------
+
+# Reference epochs (UTC):
+#   2026-05-14T14:00:00Z = 1778767200  (hour 14)
+#   2026-05-14T15:00:00Z = 1778770800  (hour 15)
+#   2026-05-14T21:00:00Z = 1778792400  (hour 21)
+_TS_14_UTC = 1778767200.0
+_TS_15_UTC = 1778770800.0
+_TS_21_UTC = 1778792400.0
+
+
+def test_no_forbidden_hours_means_no_regime_filter() -> None:
+    """Default (None) preserves prior behavior — no entries are skipped for hours."""
+    strat = Type1BtcWindowOpen(target_exit_cents=100)
+    view = _view(yes_bid=50, yes_ask=51, external_price=94_500.0, now=_TS_14_UTC)
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], EnterLimit)
+    assert strat.decision_count == 1
+
+
+def test_forbidden_utc_hour_skips_entry() -> None:
+    """A WindowOpen whose UTC hour is in the forbidden set returns
+    NoOp("regime_forbidden_hour")."""
+    strat = Type1BtcWindowOpen(
+        target_exit_cents=100,
+        forbidden_utc_hours=frozenset({14}),
+    )
+    view = _view(
+        yes_bid=50, yes_ask=51, external_price=94_500.0,
+        now=_TS_14_UTC,  # hour 14
+    )
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], NoOp)
+    assert "regime_forbidden_hour" in actions[0].reason
+    assert "utc_hour=14" in actions[0].reason
+    assert strat.skip_count == 1
+    assert strat.decision_count == 0
+
+
+def test_allowed_hour_proceeds_with_guard_active() -> None:
+    """When forbidden_utc_hours is set but the current hour is not in it,
+    the strategy continues to its normal gates."""
+    strat = Type1BtcWindowOpen(
+        target_exit_cents=100,
+        forbidden_utc_hours=frozenset({14, 21}),
+    )
+    view = _view(
+        yes_bid=50, yes_ask=51, external_price=94_500.0,
+        now=_TS_15_UTC,  # hour 15 — not in {14, 21}
+    )
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], EnterLimit)
+    assert strat.decision_count == 1
+
+
+def test_forbidden_hour_guard_runs_before_other_gates() -> None:
+    """The regime guard should fire even if the strategy would have rejected
+    on margin/spread/etc grounds. Tests that the skip is attributed to the
+    guard, not to a downstream gate."""
+    strat = Type1BtcWindowOpen(
+        target_exit_cents=100,
+        min_external_margin_pct=0.005,
+        forbidden_utc_hours=frozenset({21}),
+    )
+    # External right at strike (margin = 0%) AND hour 21 (forbidden).
+    # Without the guard this would skip with "external_too_close_to_threshold".
+    view = _view(
+        yes_bid=50, yes_ask=51, external_price=THRESHOLD,
+        now=_TS_21_UTC,
+    )
+    actions = strat.on_event(_open(), view)
+    assert len(actions) == 1
+    assert isinstance(actions[0], NoOp)
+    assert "regime_forbidden_hour" in actions[0].reason
+
+
+def test_forbidden_hour_rejects_out_of_range_values() -> None:
+    """0..23 only — values outside that range should error at construction."""
+    with pytest.raises(ValueError, match=r"0\.\.23"):
+        Type1BtcWindowOpen(forbidden_utc_hours=frozenset({24}))
+    with pytest.raises(ValueError, match=r"0\.\.23"):
+        Type1BtcWindowOpen(forbidden_utc_hours=frozenset({-1}))
+
+
+def test_forbidden_hours_with_multiple_hours_all_skip() -> None:
+    """All hours in the set should be filtered, not just the first."""
+    strat = Type1BtcWindowOpen(
+        target_exit_cents=100,
+        forbidden_utc_hours=frozenset({14, 21}),
+    )
+    for ts in (_TS_14_UTC, _TS_21_UTC):
+        view = _view(
+            yes_bid=50, yes_ask=51, external_price=94_500.0, now=ts,
+        )
+        actions = strat.on_event(_open(), view)
+        assert isinstance(actions[0], NoOp)
+        assert "regime_forbidden_hour" in actions[0].reason

@@ -47,6 +47,21 @@ def test_sweep_config_passes_parameters_to_strategy() -> None:
     assert s._confidence_cap == 0.90
 
 
+def test_sweep_config_default_forbidden_utc_hours_is_empty() -> None:
+    """Backward compat: existing configs implicitly disable the regime guard."""
+    cfg = SweepConfig()
+    s = cfg.make_strategy()
+    assert cfg.forbidden_utc_hours == frozenset()
+    assert s._forbidden_hours == frozenset()
+
+
+def test_sweep_config_passes_forbidden_utc_hours_to_strategy() -> None:
+    """Sprint 4 Day 8 Step 6: regime guard threads through make_strategy."""
+    cfg = SweepConfig(forbidden_utc_hours=frozenset({14, 21}))
+    s = cfg.make_strategy()
+    assert s._forbidden_hours == frozenset({14, 21})
+
+
 # -------------------- time_series_split --------------------
 
 def _windows(n: int) -> list[BacktestWindow]:

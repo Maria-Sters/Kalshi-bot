@@ -24,6 +24,7 @@ Sprint 2 Day 4. Staggered exits (multi-leg ladders) ship in Sprint 3.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 from phantom.strategy.actions import Action, EnterLimit, NoOp
@@ -91,6 +92,7 @@ class Type1BtcWindowOpen:
         confidence_cap: float = 0.95,
         confidence_slope: float = 10.0,
         exit_ladder: ExitLadder | None = None,
+        forbidden_utc_hours: frozenset[int] | None = None,
     ) -> None:
         if not 1 <= max_entry_price_cents < 100:
             raise ValueError("max_entry_price_cents must be in 1..99")
@@ -100,6 +102,12 @@ class Type1BtcWindowOpen:
             raise ValueError("size_per_entry must be >= 1")
         if not 1 <= target_exit_cents <= 100:
             raise ValueError("target_exit_cents must be in 1..100")
+        if forbidden_utc_hours is not None:
+            for h in forbidden_utc_hours:
+                if not 0 <= h <= 23:
+                    raise ValueError(
+                        f"forbidden_utc_hours entries must be 0..23, got {h}"
+                    )
         self._max_entry_cents = max_entry_price_cents
         self._min_margin = min_external_margin_pct
         self._max_spread = max_spread_cents
@@ -109,6 +117,11 @@ class Type1BtcWindowOpen:
         self._confidence_cap = confidence_cap
         self._confidence_slope = confidence_slope
         self._exit_ladder = exit_ladder
+        self._forbidden_hours: frozenset[int] = (
+            frozenset(forbidden_utc_hours)
+            if forbidden_utc_hours is not None
+            else frozenset()
+        )
         self._position: _OpenPosition | None = None
         self._decisions = 0
         self._skips = 0
@@ -163,7 +176,22 @@ class Type1BtcWindowOpen:
         if strike_usd <= 0:
             return self._skip("invalid_strike", f"strike_usd={strike_usd}")
 
-        # 2. External health
+        # 2. Regime guard (Sprint 4 Day 8 Step 6). When the strategy is
+        # configured with a `forbidden_utc_hours` set, skip entries whose
+        # window-open UTC hour falls in that set. This is the inline
+        # counterpart to the post-hoc cohort gate: instead of letting the
+        # strategy trade through known-bleed regimes and rejecting the
+        # config afterward, refuse the entry up front. UTC hour-of-day
+        # matches the bucketing used by `split_by_hour_of_day`.
+        if self._forbidden_hours:
+            utc_hour = datetime.fromtimestamp(view.now, tz=UTC).hour
+            if utc_hour in self._forbidden_hours:
+                return self._skip(
+                    "regime_forbidden_hour",
+                    f"utc_hour={utc_hour:02d}",
+                )
+
+        # 3. External health
         if not view.external.healthy:
             return self._skip("external_unhealthy", "")
 
