@@ -42,6 +42,7 @@ from phantom.strategy.scenarios import (
 )
 from phantom.strategy.tickers import BtcThresholdTicker, parse_btc_threshold
 from phantom.strategy.type1_btc_open import Type1BtcWindowOpen
+from phantom.strategy.type2_btc_mid_window import Type2BtcMidWindow
 from phantom.strategy.view import (
     ExternalSnapshot,
     MarketView,
@@ -73,6 +74,7 @@ __all__ = [
     "Tick",
     "TickSummary",
     "Type1BtcWindowOpen",
+    "Type2BtcMidWindow",
     "WindowClose",
     "WindowOpen",
     "default_btc_suite",
