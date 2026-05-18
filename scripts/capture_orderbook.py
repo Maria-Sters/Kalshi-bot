@@ -302,6 +302,7 @@ async def discovery_loop(
                 output_dir=output_dir,
                 config=config,
             )
+            log_pool_heartbeat(workers)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -312,6 +313,34 @@ async def discovery_loop(
                 n_workers=len(workers),
             )
         await asyncio.sleep(discovery_interval_s)
+
+
+def log_pool_heartbeat(workers: dict[str, MarketWorker]) -> None:
+    """One INFO line per discovery cycle showing pool/recorder state.
+
+    Lets the operator see at a glance whether ticks are flowing.
+    Without this, a 6-hour pilot looks identical to a 6-hour outage
+    in the log (both produce only ws_connected / reaper events).
+    """
+    for ticker, worker in workers.items():
+        try:
+            metrics = worker.pool.metrics
+            log.info(
+                "capture_pool_heartbeat",
+                ticker=ticker,
+                accepted=metrics.accepted,
+                live_conns=metrics.live_connections,
+                dedupe_size=metrics.dedupe_size,
+                rejected=dict(metrics.rejected_by_reason),
+                buffered=worker.recorder.buffered_count,
+            )
+        except Exception as exc:
+            log.warning(
+                "capture_pool_heartbeat_error",
+                ticker=ticker,
+                error=type(exc).__name__,
+                message=str(exc),
+            )
 
 
 async def shutdown_workers(workers: dict[str, MarketWorker]) -> None:
@@ -370,6 +399,16 @@ async def run_capture(
         # key in the recorder; flush within partitions every 30s / 5000 rows.
         recorder_flush_rows=5_000,
         recorder_flush_seconds=30.0,
+        # Recording-mode reaper tuning: don't kill connections that are
+        # actively producing data. Sprint 1's default of grace=8s +
+        # cycle=4s was designed for trading-latency optimization (find
+        # the fastest of many connections). For 6h+ recording we want
+        # connections to stay alive as long as possible. spawn_cycle=120
+        # checks every 2 min; jitter_grace=300 means a connection must
+        # be alive 5 min before being eligible for culling, by which
+        # time it has tens of thousands of frames in the cache.
+        spawn_cycle_seconds=120.0,
+        jitter_grace_seconds=300.0,
     )
     workers: dict[str, MarketWorker] = {}
 
@@ -430,8 +469,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Seconds between active-market discovery polls (default 60)",
     )
     p.add_argument(
-        "--connections-per-market", type=int, default=5,
-        help="Pool size per active market (default 5)",
+        "--connections-per-market", type=int, default=1,
+        help=(
+            "Pool size per active market (default 1). KXBTC15M emits "
+            "~196 frames/sec/market — one connection is plenty. The v0 "
+            "default of 5 produced zero accepted ticks against prod "
+            "(multi-connection conflict under investigation)."
+        ),
     )
     p.add_argument(
         "--duration", type=float, default=None,

@@ -416,6 +416,28 @@ async def test_shutdown_workers_empty_dict_no_op() -> None:
     assert workers == {}
 
 
+# ---------- pool heartbeat -------------------------------------------------
+
+
+def test_log_pool_heartbeat_empty_workers_no_op() -> None:
+    """No exceptions raised when there are no workers."""
+    capture_orderbook.log_pool_heartbeat({})
+
+
+def test_log_pool_heartbeat_with_workers(tmp_path: Path) -> None:
+    """Heartbeat reads metrics from each worker's pool without raising."""
+    cand = _make_candidate("K-A", close_time="2099-01-01T00:00:00Z")
+    worker = capture_orderbook.build_worker(
+        cand=cand,
+        factory=_empty_factory(),
+        output_dir=tmp_path,
+        config=PoolConfig(n_connections=1),
+    )
+    workers = {"K-A": worker}
+    # Should not raise — just emits a structlog INFO line.
+    capture_orderbook.log_pool_heartbeat(workers)
+
+
 # ---------- argparse smoke ------------------------------------------------
 
 
@@ -424,7 +446,7 @@ def test_parse_args_defaults() -> None:
     assert args.series == "KXBTC15M"
     assert args.output_dir == Path("data/orderbook")
     assert args.discovery_interval == 60.0
-    assert args.connections_per_market == 5
+    assert args.connections_per_market == 1
     assert args.duration is None
 
 
