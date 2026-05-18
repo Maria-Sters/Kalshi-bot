@@ -1,21 +1,21 @@
-# Handoff — Sprint 5 inflection (Days 1-3 shipped, strategic pivot needed)
+# Handoff — Sprint 5 Days 1-5 shipped, Step A (live orderbook capture) next
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
-> **Sprint 5 Days 1-3 chronology:** [`docs/JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md`](JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md). Five engineering commits + two major findings.
+> **Sprint 5 Days 1-3 chronology:** [`docs/JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md`](JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md). Pagination fix + v2 backfill + Type 1/Type 2 both broken.
 >
-> **Headline finding #1 (Day 2):** Sprint 4's "first profitable real-Kalshi Type 1" result was a **page-cap data artifact**. With Sprint 5's paginated v2 dataset (7.2M trades, full-window coverage), Type 1 produces 0-3 entries with near-zero PnL on full-window data.
+> **Sprint 5 Day 4 — arb probe:** ran `scripts/probe_arbitrage.py` (4 diagnostics D1-D4) against v2 data. No clean trade-only arbitrage signal exists. Trade prints are oscillation noise; standing-book imbalances require an orderbook feed we are not capturing. Confirms Step A (live orderbook capture) is the next engineering surface.
 >
-> **Headline finding #2 (Day 3):** Type 2 (mid-window directional entry, regime gate at minute 5) **also doesn't have edge** when properly stress-tested. The probe's 60% win rate was sampling bias; the sweep's val/test +12c was a config-selection artifact. The train diagnostic on 129 trades shows -2.70c/trade at 3.9% win rate with 11 of 24 UTC hours below the -5c floor — regime-brittle, not regime-classifiable.
+> **Sprint 5 Day 5 — BRTI-proxy foundation:** Coinbase historical loader shipped (`1be47e4`). Kalshi settles on CF Benchmarks BRTI which excludes Binance but includes Coinbase. The current Binance-only external is structurally biased away from settlement; Coinbase-as-second-source is the first step to a multi-exchange consensus external (Step B in the user's "arb primary + settlement-source switch in parallel" direction).
 >
-> **Strategic implication:** The BTC-vs-strike directional architecture is exhausted on KXBTC15M at minute 0 and minute 5. Sprint 5+ needs a fundamentally different feature (mean-reversion at extremes, order-flow imbalance, settlement-source-aware external, or non-directional arbitrage).
+> **User strategic direction (carry forward):** primary path is #4 pure arbitrage (Step A — live orderbook capture); in parallel #3 settlement-source-aware external (Step B — Coinbase + Binance consensus). TUI-only, no HTTP server. High-liquidity contracts only. Whale tracking / copy trading / leaderboard scraping is in the backlog (Kalshi public API exploration, not yet started).
 
-**Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 complete in research form; KXBTC15M pivot **engineering surface shipped + 14-day production backfill complete** — 1.2M trades across 1,317 markets banked in `data/kxbtc15m.duckdb`)
-**Last commit:** `836d9a3` — `feat(scripts): sweep_type1 --margins override for the margin grid dimension`
-**Branch state:** 49 commits ahead of `origin/main`
-**Tests:** 885 passing, ruff clean
+**Last touched:** 2026-05-18 (Sprint 5 Day 5 — Coinbase loader shipped; Step A multi-market launcher remains for next session)
+**Last commit:** `1be47e4` — `feat(backtest): Coinbase historical candle loader (BRTI-proxy foundation)`
+**Branch state:** 51 commits ahead of `origin/main`
+**Tests:** 906 passing, ruff clean
 
-## Sprint 5 state (Days 1-3 shipped, Day 4+ awaits strategic direction)
+## Sprint 5 state (Days 1-5 shipped, Step A next)
 
 | Commit | What |
 |---|---|
@@ -24,8 +24,13 @@
 | `dd79648` | Sprint 5 Days 1-2 docs |
 | `425d93c` | Polymorphic SweepConfig + `--strategy {type1, type2}` CLI flag; 4 new tests |
 | `836d9a3` | `--margins LIST` CLI override for the grid's margin dimension (15-min markets want smaller margins than 1-hour) |
+| `ce1604d` | Type 2 train-cohort diagnostic + Day 3 docs (the finding that killed Type 2) |
+| `af84a50` | Day 4 arbitrage probe (`scripts/probe_arbitrage.py`) — D1-D4 diagnostics; no clean trade-only arb signal in v2 data; orderbook capture required |
+| `1be47e4` | Day 5 Coinbase historical loader + driver + 21 tests — BRTI-proxy foundation (Step B groundwork) |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
+
+**Coinbase cache: not yet populated.** Schema deploys on first run (`scripts/backfill_coinbase.py`); operator step to actually backfill the May 2-15 range to mirror v2 KXBTC15M.
 
 ## Sprint 5 Day 3 — Type 2 sweep arc + train-cohort diagnostic
 
@@ -42,16 +47,64 @@ The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val
 
 **Sprint 4 acceptance #2 addendum (updated):** With Sprint 5 hindsight, both Type 1 AND Type 2 fail when stress-tested against full-window data. The BTC-vs-strike directional architecture doesn't have edge on KXBTC15M.
 
-## What's next (Sprint 5 Day 4+) — strategic decision required
+## What's next (Sprint 5 Days 6+) — Step A is the engineering surface
 
-The BTC-vs-strike directional pattern is exhausted on this universe at minute 0 (Type 1) and minute 5 (Type 2). Candidate next directions, none of them strictly downstream of code already shipped:
+**Strategic direction (recorded 2026-05-17):** user picked #4 pure arbitrage as primary, #3 settlement-source-aware external in parallel. The arb engine and the BRTI-proxy external feed each other — better external pricing tightens "fair value" bounds for arb decisions. Constraints: TUI-only (no HTTP server per PDF security argument), execution-speed focus, high-liquidity contracts.
 
-1. **Mean-reversion at price extremes.** When `yes_mid` is at 90+ with 10+ min to close, the convergence probability is high. Bet against extremes regardless of BTC direction.
-2. **Order-flow imbalance.** v2 data has `taker_side` per trade — track aggressive imbalances in early window as a signal.
-3. **Settlement-source-aware external.** Kalshi settles on CF Benchmarks BRTI, not Binance. Build a better external proxy from multiple feeds.
-4. **Pure-arbitrage strategy.** No directional thesis; look for bid/ask gaps or temporary mispricings.
+### Step A — Live orderbook capture (multi-market launcher) — **TOP PRIORITY**
 
-Any of these is a substantial new strategy class. Recommended sequencing: probe-first (analyze v2 data for the relevant feature) before committing to engineering.
+The Day 4 arb probe (`af84a50`) confirmed: trade prints alone don't expose arb signal. Trade-time mid-prices on KXBTC15M oscillate too fast and the prints are too sparse mid-window. **What we don't have is the standing book** (best bid / best ask depths per side). That's where mispricing lives — wide spreads where one side is parked away from fair value, crossable ladders that get hit by a smarter participant before us.
+
+The Sprint 1 6-layer hardened WebSocket pool (`src/phantom/kalshi/pool.py`) already does this for a single market. **Step A is the multi-market launcher** that subscribes the pool to N high-liquidity KXBTC15M markets simultaneously and writes their orderbook deltas to Parquet via the existing `ParquetRecorder`.
+
+**Design notes for next session:**
+
+1. **Discovery loop.** Every ~60 seconds (or on schedule), call `list_active_markets(series="KXBTC15M")` to get the currently-open 15-min windows. KXBTC15M opens a new market every 15 min on a fixed grid; at any time there are ~1-2 active windows. Subscribe the pool to all active markets via `subscribe_markets(tickers=[...])`.
+2. **High-liquidity filter.** Once we have ~12-24h of multi-market data we can rank tickers by `cum_volume_cents` and prioritize the top-quartile. For the first launch, take every active KXBTC15M market — it's only ~2 concurrent subscriptions worth of WS load.
+3. **Operator-driven runtime.** Like the T-prefix backfill, the launcher runs in a long-lived Python process owned by the operator's terminal. No daemon, no scheduler — just `uv run python scripts/capture_orderbook.py --series KXBTC15M --duration 24h --out data/orderbook/`. Wrap in `Tee-Object` for log capture.
+4. **Failure mode budget.** The pool already handles reconnect, sequence gaps, message-rate limits. Step A only needs to handle the launcher-level failures: discovery API hiccups (retry with backoff), full disk (rotate Parquet hourly), graceful Ctrl+C (close all subscriptions, flush recorder).
+5. **What to write.** Each `MarketTick` event from the pool already carries `received_at_ms` (Sprint 1 backlog item `431b7e6`); the `ParquetRecorder` already serializes them. Step A doesn't change the recorder — it just spawns more concurrent subscriptions feeding the same recorder.
+6. **Parquet shape.** One file per `(ticker, hour)`. The recorder compaction (`d53b447`) coalesces these into per-day files post-hoc. The kalshi_db loader's `parquet_recorder` path (`235af22`) is already a working consumer of this shape.
+
+**Acceptance criteria for Step A launch:**
+- 6-hour pilot run captures ≥4 markets' full lifetimes (open → close).
+- Per-market trade counts within 5% of what `/markets/trades` shows for the same window (validates we're not dropping ticks).
+- Orderbook reconstruction at any sampled second produces a non-empty `(bid_levels, ask_levels)` snapshot for ≥90% of seconds where the market was open.
+- ParquetRecorder writes one file per market per hour, no corruption, sum of file sizes < 500 MB / 24h.
+
+**Out of scope for Step A first commit:**
+- Multi-day operator runbook (will write after the pilot validates).
+- Auto-restart on operator-laptop-sleep (use `caffeinate`/PowerShell `Power-cfg` if needed).
+- Cross-machine VPS deployment (memory: user is in Worcester, MA; prefers US-East VPS; not setting that up this sprint).
+
+### Step B — Multi-source consensus external (in flight)
+
+Foundation shipped today (`1be47e4` — Coinbase historical loader). The remaining work:
+
+1. **Operator: run the Coinbase backfill** for the same date range as v2 KXBTC15M:
+   ```powershell
+   $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
+   $env:PYTHONUTF8 = "1"
+   uv run python scripts/backfill_coinbase.py `
+       --start 2026-05-02 --end 2026-05-15 `
+       --db data\coinbase.duckdb
+   ```
+   Expected runtime: ~1-2h (20,160 candles, ~70 paginated API calls, no auth, ~10 req/s public rate limit). Resumable.
+
+2. **Loader integration.** Extend `src/phantom/backtest/loaders/kalshi_db.py` to read external from a list of source DBs (currently hard-codes Binance). Existing `ConsensusExternalSource` from Sprint 2 already implements multi-source consensus — wire it through `generate_real_kalshi_windows` so the caller can pass `external_sources=[binance, coinbase]` or `external_sources=[binance, coinbase, kraken]` once we add more sources.
+
+3. **Re-sweep Type 1 + Type 2 on consensus-external data.** Both strategies were declared dead against Binance-only external. If Coinbase shifts the per-window external mid by ≥5c on a meaningful fraction of windows, the dead-call needs re-validating. Expected outcome is "still dead but slightly less so" — but the test costs an hour and is worth doing before fully writing off the directional thesis.
+
+### Step C — Whale tracking / copy trading / leaderboard scraping (backlog)
+
+User added this to the "additional tips for high returns" list. Not yet started. Kalshi's public API has `/exchange/leaderboard` (read-only) — explore in a separate probe session before deciding scope. Defer until Step A's orderbook capture is producing data.
+
+### Sequencing recommendation
+
+1. **Next session opens with Step A multi-market launcher.** This is the biggest source of unknowns — writing it first front-loads the discovery risk.
+2. **In parallel (operator-driven, no Claude session needed):** kick off the Coinbase backfill via the command in Step B(1). It runs in the background while Step A is being written.
+3. **After Step A's 6-hour pilot succeeds:** write the consensus-external loader (Step B(2)) and re-sweep (B(3)).
+4. **After 24-48h of orderbook data is banked:** write the arb-detection strategy (orderbook-based, not trade-based).
 
 ## Sprint 4 acceptance #2 — addendum
 
@@ -65,12 +118,10 @@ The mechanism: v1 captured only the last ~3 min of each window, so Type 1's wind
 
 **This is the discipline of real-data sprints working as designed** — find the weakness in backtest, not in production. Sprint 5's pagination fix made the weakness visible. The Sprint 4 result is preserved as the historical record; this addendum is the corrected interpretation.
 
-## What's next (Sprint 5 Day 3+)
+## Historical context — Step 4 backfill (KXBTC15M v1)
 
-1. **Wire Type 2 into the sweep pipeline** — parallel `Type2SweepConfig` (or extend `SweepConfig` with a `strategy_kind` field) + CLI flag. Run full CV on v2 dataset to get backtest numbers (fills, exits, PnL).
-2. **Tune Type 2 parameters** as sweep dimensions: regime band, `entry_after_seconds`, `min_external_margin_pct`.
-3. Cross-universe T-prefix vs KXBTC15M v2 notebook (Sprint 4 retro #7, lower priority).
-4. Live wide-regime capture (Sprint 4 retro #4) — now partially obviated by the pagination fix; still useful for going-forward.
+> Superseded by the Sprint 5 v2 backfill (paginated, 7.2M trades). The v1 notes below are kept for the historical record of the universe pivot.
+
 **Step 4a backfill** completed cleanly 2026-05-16 — 165,073 trades / 180 markets / 24-min runtime.
 **Step 4c (14-day extended) backfill** completed cleanly 2026-05-16 — 1,061,925 trades / 1,137 new markets / ~2.7h runtime. Loader smoke test on the combined 14-day dataset yielded **1,218 backtest windows** (vs T-prefix's 9), 55/44 YES/NO split, all 900s spans.
 **Prod backfill completed:** task `bqdyf38td` finished cleanly 2026-05-15 23:50 UTC after 20.7h against prod. **6,594 trades across 880 tickers, 18 HTTP/2 reconnects all recovered, 0 errors.**
@@ -788,6 +839,9 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+1be47e4  feat(backtest): Coinbase historical candle loader (BRTI-proxy foundation)
+af84a50  diag: arb probe on v2 data - no trade-only signal; orderbook capture needed
+ce1604d  docs+diag: Sprint 5 Day 3 - Type 2 has no edge either; both gates story revised
 836d9a3  feat(scripts): sweep_type1 --margins override for the margin grid dimension
 425d93c  feat(sweep): polymorphic SweepConfig + --strategy type2 wire-up
 dd79648  docs: Sprint 5 Days 1-2 - pagination fix, v2 backfill, Type 1 broken on full-window, Type 2 design
@@ -841,4 +895,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 substantially advanced understanding: the pagination fix (`73d021c`) unlocked the v2 dataset (7.2M trades, 5.89× v1); the v2 Type 1 sweep exposed Sprint 4's +41.35c as a page-cap data artifact; Type 2 (`3c4333b`) tested the regime-aware mid-window thesis; the polymorphic sweep wiring (`425d93c`) + `--margins` override (`836d9a3`) enabled a proper sweep; **the train-cohort diagnostic on 129 trades revealed Type 2's val/test "+12c sharpe 2" result was a config-selection artifact — Type 2's real economics are -2.70c/trade with 3.9% win rate and 11/24 UTC hours bleeding.** Both Type 1 and Type 2 fail when stress-tested against full-window data; the BTC-vs-strike directional architecture is exhausted on this universe. Sprint 5 Day 4+ requires a strategic decision on the next strategy direction (4 candidates listed in this HANDOFF). 885 tests all-green, ruff clean, 49 commits ahead of `origin/main`.
+That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. Day 4 probe (`af84a50`) confirmed trade-only arb has no clean signal — orderbook capture is required. Day 5 (`1be47e4`) shipped the Coinbase historical loader as Step B's foundation. **Step A (multi-market live orderbook capture) is the next engineering surface and the top priority for next session.** Coinbase backfill is operator-runnable right now (~1-2h, no Claude session needed). 906 tests all-green, ruff clean, 51 commits ahead of `origin/main`.
