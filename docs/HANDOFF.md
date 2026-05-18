@@ -1,24 +1,57 @@
-# Handoff — Sprint 5 in flight (Days 1-2 shipped)
+# Handoff — Sprint 5 inflection (Days 1-3 shipped, strategic pivot needed)
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
-> **Sprint 5 Days 1-2 chronology:** [`docs/JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md`](JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md). Two engineering commits + one major finding.
+> **Sprint 5 Days 1-3 chronology:** [`docs/JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md`](JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md). Five engineering commits + two major findings.
 >
-> **Headline finding (Day 2):** Sprint 4's "first profitable real-Kalshi Type 1" result was a **page-cap data artifact, not strategy alpha**. With Sprint 5's paginated v2 dataset (7.2M trades, full-window coverage), Type 1 produces 0-3 entries with near-zero PnL. The Sprint 4 cohort gate caught a real 14:00 UTC signal; what it didn't catch is that the OTHER 23 hours of Type 1 entries were also data-conditioned. Better to learn this now than after a Sprint 6 live launch.
+> **Headline finding #1 (Day 2):** Sprint 4's "first profitable real-Kalshi Type 1" result was a **page-cap data artifact**. With Sprint 5's paginated v2 dataset (7.2M trades, full-window coverage), Type 1 produces 0-3 entries with near-zero PnL on full-window data.
+>
+> **Headline finding #2 (Day 3):** Type 2 (mid-window directional entry, regime gate at minute 5) **also doesn't have edge** when properly stress-tested. The probe's 60% win rate was sampling bias; the sweep's val/test +12c was a config-selection artifact. The train diagnostic on 129 trades shows -2.70c/trade at 3.9% win rate with 11 of 24 UTC hours below the -5c floor — regime-brittle, not regime-classifiable.
+>
+> **Strategic implication:** The BTC-vs-strike directional architecture is exhausted on KXBTC15M at minute 0 and minute 5. Sprint 5+ needs a fundamentally different feature (mean-reversion at extremes, order-flow imbalance, settlement-source-aware external, or non-directional arbitrage).
 
 **Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 complete in research form; KXBTC15M pivot **engineering surface shipped + 14-day production backfill complete** — 1.2M trades across 1,317 markets banked in `data/kxbtc15m.duckdb`)
-**Last commit:** `3c4333b` — `feat(strategy): Type2BtcMidWindow - mid-window directional entry with regime gate`
-**Branch state:** 46 commits ahead of `origin/main`
-**Tests:** 881 passing, ruff clean
+**Last commit:** `836d9a3` — `feat(scripts): sweep_type1 --margins override for the margin grid dimension`
+**Branch state:** 49 commits ahead of `origin/main`
+**Tests:** 885 passing, ruff clean
 
-## Sprint 5 state (Days 1-2 shipped, Day 3+ open)
+## Sprint 5 state (Days 1-3 shipped, Day 4+ awaits strategic direction)
 
 | Commit | What |
 |---|---|
 | `73d021c` | Pagination fix — `/markets/trades` + `/historical/trades` now cursor-page. Verified live: 978 → 7,620 trades on top market, 100% window coverage. |
-| `3c4333b` | Type 2 strategy + 25 tests + probe script. Probe on v2 data: **10 entries / 60% entry-tick win rate / median entry 40c**. |
+| `3c4333b` | Type 2 strategy + 25 tests + probe script. Probe on v2 data: 10 entries / 60% entry-tick win rate (sampling bias — see Day 3 finding). |
+| `dd79648` | Sprint 5 Days 1-2 docs |
+| `425d93c` | Polymorphic SweepConfig + `--strategy {type1, type2}` CLI flag; 4 new tests |
+| `836d9a3` | `--margins LIST` CLI override for the grid's margin dimension (15-min markets want smaller margins than 1-hour) |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
+
+## Sprint 5 Day 3 — Type 2 sweep arc + train-cohort diagnostic
+
+Four iterative sweep runs on Type 2 followed by a definitive train-cohort diagnostic. Summary:
+
+| Run | Trades (T+V+T) | Test mean PnL | Test sharpe | OOS gate | Cohort gate |
+|---|---:|---:|---:|---|---|
+| Tight gates | 7 | +56c on 2 trades | 99.86 | ✅ PASS | ❌ no eligible cohort |
+| Loose gates (--margins 0.0001 + regime [20,80]) | 119 | +12c on 54 trades | 1.99 | ✅ PASS | ❌ 18:00 UTC -22c |
+| Loose + guard `{18}` | 113 | +12.98c on 51 trades | 2.09 | ✅ PASS | ❌ 07:00 UTC -20c (whack-a-mole) |
+| **Train-only diagnostic** | **129 train** | **-2.70c/trade** | — | — | **11/24 hours bleeding** |
+
+The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val/test "positive" results were **the val-picked config landing on a favorable subset**. With 129 trades on train (statistical power), Type 2 has 3.9% win rate at -2.70c/trade. Half of all UTC hours bleed.
+
+**Sprint 4 acceptance #2 addendum (updated):** With Sprint 5 hindsight, both Type 1 AND Type 2 fail when stress-tested against full-window data. The BTC-vs-strike directional architecture doesn't have edge on KXBTC15M.
+
+## What's next (Sprint 5 Day 4+) — strategic decision required
+
+The BTC-vs-strike directional pattern is exhausted on this universe at minute 0 (Type 1) and minute 5 (Type 2). Candidate next directions, none of them strictly downstream of code already shipped:
+
+1. **Mean-reversion at price extremes.** When `yes_mid` is at 90+ with 10+ min to close, the convergence probability is high. Bet against extremes regardless of BTC direction.
+2. **Order-flow imbalance.** v2 data has `taker_side` per trade — track aggressive imbalances in early window as a signal.
+3. **Settlement-source-aware external.** Kalshi settles on CF Benchmarks BRTI, not Binance. Build a better external proxy from multiple feeds.
+4. **Pure-arbitrage strategy.** No directional thesis; look for bid/ask gaps or temporary mispricings.
+
+Any of these is a substantial new strategy class. Recommended sequencing: probe-first (analyze v2 data for the relevant feature) before committing to engineering.
 
 ## Sprint 4 acceptance #2 — addendum
 
@@ -725,7 +758,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 881 passed
+uv run pytest -q               # → 885 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -755,6 +788,9 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+836d9a3  feat(scripts): sweep_type1 --margins override for the margin grid dimension
+425d93c  feat(sweep): polymorphic SweepConfig + --strategy type2 wire-up
+dd79648  docs: Sprint 5 Days 1-2 - pagination fix, v2 backfill, Type 1 broken on full-window, Type 2 design
 3c4333b  feat(strategy): Type2BtcMidWindow - mid-window directional entry with regime gate
 73d021c  feat(kalshi): paginate /markets/trades + /historical/trades - captures full window
 0600682  docs: Sprint 4 close - RETROS/sprint-4.md + sprint-4-complete close-out
@@ -805,4 +841,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed (tag `sprint-4-complete` on `0600682`).** Sprint 5 Days 1-2 advanced the project substantially: the pagination fix (`73d021c`) closed Sprint 4 retro #3 and unlocked the v2 dataset (7.2M trades, 5.89× v1 at the same time range); the Step 5 v2 sweep exposed that Type 1's Sprint 4 +41.35c result was a page-cap data artifact (Type 1 produces 0-3 entries with ~0c PnL on full-window data); Type 2 (`3c4333b`) ships the regime-aware mid-window strategy with 60% entry-tick win rate across 10 probe entries on v2. The work in front of you is wiring Type 2 into the sweep pipeline for real backtest metrics (fills + exits + PnL). 881 tests all-green, ruff clean, 46 commits ahead of `origin/main`.
+That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 substantially advanced understanding: the pagination fix (`73d021c`) unlocked the v2 dataset (7.2M trades, 5.89× v1); the v2 Type 1 sweep exposed Sprint 4's +41.35c as a page-cap data artifact; Type 2 (`3c4333b`) tested the regime-aware mid-window thesis; the polymorphic sweep wiring (`425d93c`) + `--margins` override (`836d9a3`) enabled a proper sweep; **the train-cohort diagnostic on 129 trades revealed Type 2's val/test "+12c sharpe 2" result was a config-selection artifact — Type 2's real economics are -2.70c/trade with 3.9% win rate and 11/24 UTC hours bleeding.** Both Type 1 and Type 2 fail when stress-tested against full-window data; the BTC-vs-strike directional architecture is exhausted on this universe. Sprint 5 Day 4+ requires a strategic decision on the next strategy direction (4 candidates listed in this HANDOFF). 885 tests all-green, ruff clean, 49 commits ahead of `origin/main`.

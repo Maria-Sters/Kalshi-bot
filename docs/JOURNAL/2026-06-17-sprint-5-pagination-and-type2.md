@@ -196,8 +196,139 @@ These knobs are exactly what the Sprint 5 next commit (Type 2 sweep integration)
 | 2 | Type 2 strategy + probe (retro #5) | ✅ `Type2BtcMidWindow` + 25 tests + probe script; 60% entry-tick win rate on 10 entries over 1,218 windows | `3c4333b` |
 | 3+ | Type 2 sweep integration + full backtest | ⏸ next commit | — |
 
-## Closing
+## Closing (Days 1-2)
 
 Sprint 5 Days 1-2 substantially advanced the project's understanding of the universe. The pagination fix exposed a critical data-quality assumption that had inflated Sprint 4's headline result. The v2 backfill is the real-data foundation that Sprint 4 thought it had. Type 2 is the next credible swing — same regime-thesis-from-probe-3 turned into code, validated against the now-correct data.
 
 The honest framing — that Type 1's Sprint 4 result was a page-cap artifact — is uncomfortable but right. The cohort gate did catch a real signal at 14:00 UTC in Sprint 4; what it didn't catch is that the OTHER 23 hours of Type 1 entries were also data-conditioned. With v2 data, Type 1 produces 0-3 entries and ~0c PnL. The strategy doesn't have an edge in this universe at this entry timing. Type 2 might.
+
+---
+
+# Day 3 (2026-06-18) — Type 2 sweep + train-cohort diagnostic: Type 2 doesn't have edge either
+
+The pivot from probe to full sweep produced four iterative runs, then a definitive diagnostic. The headline finding is identical in shape to Day 2's Type 1 finding: **the val/test "positive" results were sample-size and selection artifacts**. Type 2's real performance on a statistically-meaningful sample is a 3.9% win rate at -2.70c/trade.
+
+## What shipped
+
+- **Sweep integration commit** (`425d93c`): `SweepConfig` made polymorphic via `strategy_kind: Literal["type1", "type2"]` with Type-2-only fields (`entry_after_seconds`, `regime_min_yes_mid`, `regime_max_yes_mid`). `make_strategy()` branches; CLI gains `--strategy {type1, type2}` plus Type-2-config flags. 4 new tests. 885 total.
+- **--margins CLI override** (`836d9a3`): the grid's hard-coded margins (0.001, 0.005, 0.01) are tuned for 1-hour markets; KXBTC15M wants smaller. The new `--margins LIST` flag overrides the grid's margin dimension without touching the cross-product of other dimensions.
+- **Train-cohort diagnostic** (`scripts/analyze_type2_train_cohorts.py`): loads v2 windows, applies the chronological 60/20/20 split, runs the loose-gate Type 2 winner config on the train slice ONLY, prints all 24 UTC-hour cohorts with their PnL and which fail the -5c floor.
+
+## Iteration 1: Type 2 sweep with tight gates (default grid)
+
+Same config as the Step 5 v4 Type 1 acceptance run, but `--strategy type2`. `--min-trades 1` (sparse signal expected) + cohort floor -5c.
+
+| Sample | Trades | Win | Mean PnL | Sharpe |
+|---|---:|---:|---:|---:|
+| TRAIN | 4 | 75% | +37.65c | 1.71 |
+| VAL | 1 | 0% | -34.55c | 0 |
+| TEST | 2 | 50% | +56.08c | 99.86 |
+
+OOS gate: ✅ PASS (-262.3% degradation = improvement). Cohort gate: ❌ FAIL — "no cohort with ≥3 trades; cannot evaluate floor". Sample too small to gate-evaluate.
+
+The +56c test result on **2 trades** looked promising, but the sharpe of 99.86 is the artifact of zero variance across 2 similar trades.
+
+## Iteration 2: loose gates (--margins 0.0001,0.0005,0.001, regime [20,80])
+
+The tight gates were over-restrictive: probe showed 93.2% of windows skip on the 0.1% margin floor. Loosening to allow 0.01% margin + widening the regime band from [30,70] to [20,80] should surface more entries.
+
+| Sample | Trades | Win | Mean PnL | Sharpe |
+|---|---:|---:|---:|---:|
+| TRAIN (ranked) | 8 | 50% | +16.49c | 0.96 |
+| VAL (winner picked) | 57 | 8.8% | +4.97c | 0.84 |
+| TEST | **54** | **13%** | **+12.00c** | **1.99** |
+
+OOS gate: ✅ PASS (-141.4% = improvement). Cohort gate: ❌ FAIL at 18:00 UTC (9 trades, 0/9 wins, -22.82c).
+
+This looked like the real deal — statistically meaningful trade count, sharpe ~2, positive test PnL. Same "cohort surfaces real bleed" pattern as Sprint 4 Step 5.
+
+## Iteration 3: regime guard for 18:00 UTC
+
+Applied `--forbidden-utc-hours 18`. Whack-a-mole: the cohort gate moved to the next-worst.
+
+| Sample | Trades | Win | Mean PnL | Sharpe | Cohort fail |
+|---|---:|---:|---:|---:|---|
+| TEST | 51 | 13.7% | +12.98c | 2.09 | 07:00 UTC (6 trades, 0/6, -20.12c) |
+
+Test metrics held up — slight improvement, in fact. The strategy's overall +12c edge appears robust to which one hour is excluded.
+
+## The diagnostic: how many bad hours total?
+
+If only 2-3 hours are bad, Sprint 4 Step 6's multi-hour guard is the disciplined fix. If many hours are bad, the strategy is regime-brittle and guarding them all is overfitting.
+
+Ran `scripts/analyze_type2_train_cohorts.py` to enumerate ALL train-set cohorts on the loose-gate Type 2 winner config:
+
+**Result: 11 of 24 UTC hours below the -5c floor on TRAIN.** Roughly half the day is unprofitable.
+
+```
+00:00 UTC   3 trades   0.0% win   -33.12c  FAIL
+02:00 UTC   4 trades   0.0% win   -13.63c  FAIL
+05:00 UTC   4 trades   0.0% win   -10.11c  FAIL
+06:00 UTC   5 trades   0.0% win   -26.48c  FAIL
+07:00 UTC   4 trades   0.0% win   -13.95c  FAIL
+10:00 UTC   7 trades   0.0% win   -27.71c  FAIL
+16:00 UTC   6 trades   0.0% win    -8.13c  FAIL
+17:00 UTC   6 trades   0.0% win   -25.39c  FAIL
+18:00 UTC   5 trades   0.0% win   -29.34c  FAIL
+19:00 UTC   6 trades   0.0% win   -18.58c  FAIL
+23:00 UTC   5 trades   0.0% win   -31.97c  FAIL
+```
+
+And critically — the TRAIN-set overall economics:
+
+```
+trades:    129
+total PnL: -348.32c
+mean PnL:  -2.70c/trade
+win rate:  3.9%
+```
+
+## The chain of dilution — Type 2's real economics
+
+| Step | Sample | Win % | Mean PnL/trade | Interpretation |
+|---|---:|---:|---:|---|
+| Probe (Day 2) | 10 entries | 60% | (+17c implied) | Sampling bias |
+| Sweep tight (Day 3) | 7 total | 50% train, 50% test | +37c/+56c | Tiny-sample noise |
+| Sweep loose (Day 3) | 119 total | 8.8% val / 13% test | +4.97c / +12c | Looked statistically real, but val-pick selected an outlier config |
+| **Train diagnostic (Day 3)** | **129** | **3.9%** | **-2.70c** | **True picture** |
+
+The probe's 60% entry-tick win rate was sampling bias. The sweep's test +12c was the val-picked config landing on a favorable subset. **Type 2 with 129 trades on train is a losing strategy.**
+
+## Why the val/test picked positive configs
+
+The chronological 60/20/20 split puts train at May 2-9, val at May 9-12, test at May 12-15. Each slice is a different market regime. The val-picked config is the one that worked in the val period; that period happened to be more favorable to the configuration than train.
+
+Plus the "best by val" rule on a sparse-signal strategy creates a heavy selection bias — out of 72 configs, the val-best is statistically expected to be a positive outlier even if the true distribution is centered near zero.
+
+## Strategic conclusion
+
+**Both Type 1 and Type 2 fail when properly stress-tested against full-window KXBTC15M data.** The architectural pattern "directional bet on BTC vs strike at time T" doesn't have edge here. Kalshi's KXBTC15M market efficiently prices in BTC's signal at both minute 0 (Type 1) and minute 5 (Type 2).
+
+The Sprint 4 retro listed open item #5 as "regime-aware strategy v2". Type 2 was that work product. It doesn't work. The next swing needs to be **fundamentally different from the BTC-vs-strike pattern**:
+
+1. **Mean-reversion at price extremes.** When `yes_mid` is at 90+ with 10+ min to close, the convergence probability is high. Bet against extremes regardless of BTC direction.
+2. **Order-flow imbalance (taker_side aggressiveness).** Probe-3 didn't analyze taker_side. The v2 data has it. Aggressive YES-side takers at low yes_mid could indicate undervaluation.
+3. **Settlement-source-aware external signal.** Kalshi settles on CF Benchmarks BRTI, not Binance close. Binance has been our external proxy. Using actual BRTI (or constructing a better proxy from multiple sources) could sharpen the directional signal — IF the issue is "noise in external", which the train diagnostic suggests is not the bottleneck (the issue is the market efficiency).
+4. **Arbitrage / no directional thesis.** Look for bid/ask gaps or temporary mispricings rather than betting on BTC direction.
+
+## Sprint 5 burn-down (post-Day-3)
+
+| Day | Status |
+|---|---|
+| 1 | ✅ Pagination fix (`73d021c`) |
+| 1-2 | ✅ v2 backfill (Phase A + B, 7.2M trades) |
+| 2 | ⚠️ Type 1 v2 finding: page-cap-data-conditioned |
+| 2 | ✅ Type 2 strategy + 25 tests + probe (`3c4333b`); probe 60% win rate (sampling bias) |
+| 2 | ✅ Sprint 5 Days 1-2 docs (`dd79648`) |
+| 3 | ✅ Sweep integration (`425d93c`) |
+| 3 | ✅ `--margins` CLI override (`836d9a3`) |
+| 3 | ⚠️ Type 2 sweeps + train-cohort diagnostic: **Type 2 also doesn't have edge** |
+| 4+ | ⏸ Strategic decision: which next-strategy direction? |
+
+## Closing (Day 3)
+
+Sprint 5 has now stress-tested both Type 1 and Type 2 against full-window KXBTC15M data. Neither has edge. The two-day arc from Day 2's Type 1 finding to Day 3's Type 2 finding is the disciplined sequence: build, test, find the leak, build the next thing, test it, find the next leak.
+
+The **strategic implication for Sprint 5+** is that the BTC-vs-strike directional architecture is exhausted on this universe at this granularity. Different feature(s) are needed. The v2 dataset is rich enough to support whatever comes next; that's the foundation Day 1's pagination fix laid.
+
+Sprint 5 has been brutally honest with itself. That's how it should be.
