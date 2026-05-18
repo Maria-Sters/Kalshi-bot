@@ -81,16 +81,29 @@ def _parse_forbidden_hours(raw: str | None) -> frozenset[int]:
     return frozenset(out)
 
 
-def _build_grid(name: str) -> list[SweepConfig]:
-    """Pick a grid by name. Small grids are fast; wide grids are thorough."""
+def _build_grid(
+    name: str, *, margins_override: list[float] | None = None,
+) -> list[SweepConfig]:
+    """Pick a grid by name. Small grids are fast; wide grids are thorough.
+
+    `margins_override` (Sprint 5): when provided, replaces the named grid's
+    margins dimension with these values. Other dimensions are unchanged.
+    Useful for tuning per-universe (15-min KXBTC15M markets want smaller
+    margins than 1-hour KXBTC).
+    """
     if name == "tiny":
+        if margins_override:
+            return [
+                SweepConfig(min_external_margin_pct=m, max_entry_price_cents=85)
+                for m in margins_override
+            ]
         return [
             SweepConfig(min_external_margin_pct=0.005, max_entry_price_cents=85),
             SweepConfig(min_external_margin_pct=0.01, max_entry_price_cents=85),
             SweepConfig(min_external_margin_pct=0.005, max_entry_price_cents=70),
         ]
     if name == "default":
-        margins = [0.001, 0.005, 0.01]
+        margins = margins_override if margins_override else [0.001, 0.005, 0.01]
         spreads = [5, 10]
         max_entries = [70, 80, 85]
         targets = [90, 100]
@@ -108,7 +121,7 @@ def _build_grid(name: str) -> list[SweepConfig]:
             )
         ]
     if name == "wide":
-        margins = [0.001, 0.005, 0.01, 0.02]
+        margins = margins_override if margins_override else [0.001, 0.005, 0.01, 0.02]
         spreads = [2, 5, 10, 15]
         max_entries = [60, 70, 80, 85, 90]
         targets = [70, 80, 90, 100]
@@ -270,6 +283,13 @@ def main(argv: list[str] | None = None) -> int:
                         "-> tight regime, skip.")
     # Sweep args
     p.add_argument("--grid", default="default", help="tiny|default|wide")
+    p.add_argument("--margins", default=None,
+                   help="Comma-separated list of min_external_margin_pct values "
+                        "to override the grid's margin dimension (e.g. "
+                        "--margins 0.0001,0.001,0.005). When set, the grid is "
+                        "regenerated with these margins; all other dimensions "
+                        "unchanged. Useful for tuning per-universe (15-min "
+                        "markets want smaller margins than 1-hour).")
     p.add_argument("--min-trades", type=int, default=10,
                    help="filter configs with <N trades on val")
     p.add_argument("--max-degradation", type=float, default=0.20,
@@ -337,7 +357,19 @@ def main(argv: list[str] | None = None) -> int:
         windows = dataset.windows
         n_windows = len(windows)
 
-    grid = _build_grid(args.grid)
+    margins_override: list[float] | None = None
+    if args.margins:
+        try:
+            margins_override = [float(s.strip()) for s in args.margins.split(",") if s.strip()]
+        except ValueError:
+            print(f"ERROR: --margins parse failed: {args.margins!r}", file=sys.stderr)
+            return 2
+        if not margins_override or any(m < 0 for m in margins_override):
+            print(f"ERROR: --margins must be non-negative floats: {args.margins!r}",
+                  file=sys.stderr)
+            return 2
+        print(f"Margin override: {margins_override}")
+    grid = _build_grid(args.grid, margins_override=margins_override)
     forbidden_hours = _parse_forbidden_hours(args.forbidden_utc_hours)
     if forbidden_hours:
         grid = [
