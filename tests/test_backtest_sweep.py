@@ -62,6 +62,55 @@ def test_sweep_config_passes_forbidden_utc_hours_to_strategy() -> None:
     assert s._forbidden_hours == frozenset({14, 21})
 
 
+def test_sweep_config_default_strategy_kind_is_type1() -> None:
+    """Backward compat: configs default to Type 1."""
+    cfg = SweepConfig()
+    assert cfg.strategy_kind == "type1"
+    s = cfg.make_strategy()
+    assert s.name == "type1_btc_window_open"
+
+
+def test_sweep_config_strategy_kind_type2_produces_type2_instance() -> None:
+    """Sprint 5: strategy_kind='type2' switches the make_strategy() output."""
+    from phantom.strategy import Type2BtcMidWindow
+    cfg = SweepConfig(strategy_kind="type2")
+    s = cfg.make_strategy()
+    assert isinstance(s, Type2BtcMidWindow)
+    assert s.name == "type2_btc_mid_window"
+
+
+def test_sweep_config_type2_passes_type2_only_params() -> None:
+    """Type-2-only fields thread through make_strategy when strategy_kind='type2'."""
+    cfg = SweepConfig(
+        strategy_kind="type2",
+        entry_after_seconds=240,
+        regime_min_yes_mid=25,
+        regime_max_yes_mid=75,
+        forbidden_utc_hours=frozenset({3}),
+    )
+    s = cfg.make_strategy()
+    assert s._entry_after == 240
+    assert s._regime_min == 25
+    assert s._regime_max == 75
+    assert s._forbidden_hours == frozenset({3})
+
+
+def test_sweep_config_type1_ignores_type2_only_fields() -> None:
+    """When strategy_kind='type1', the Type-2-only fields are ignored
+    (no Type 2 attributes leak onto the Type 1 instance)."""
+    cfg = SweepConfig(
+        strategy_kind="type1",
+        entry_after_seconds=999,       # set but should be ignored
+        regime_min_yes_mid=5,
+        regime_max_yes_mid=95,
+    )
+    s = cfg.make_strategy()
+    assert s.name == "type1_btc_window_open"
+    # Type 1 instances don't carry the Type-2-only state.
+    assert not hasattr(s, "_entry_after")
+    assert not hasattr(s, "_regime_min")
+
+
 # -------------------- time_series_split --------------------
 
 def _windows(n: int) -> list[BacktestWindow]:

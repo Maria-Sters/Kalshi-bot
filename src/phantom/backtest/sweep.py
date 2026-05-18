@@ -27,20 +27,31 @@ from typing import Literal
 from phantom.backtest.cohorts import Cohort, split_by_hour_of_day
 from phantom.backtest.harness import BacktestResult, BacktestWindow, run_backtest
 from phantom.execution.fee_model import DEFAULT_FEE_MODEL, KalshiFeeModel
+from phantom.strategy.base import Strategy
 from phantom.strategy.type1_btc_open import Type1BtcWindowOpen
+from phantom.strategy.type2_btc_mid_window import Type2BtcMidWindow
 
 
 @dataclass(frozen=True, slots=True)
 class SweepConfig:
-    """One point in the Type 1 parameter space.
+    """One point in the strategy parameter space.
 
-    `forbidden_utc_hours` (Sprint 4 Day 8 Step 6) is the inline regime
-    guard: a set of UTC hour-of-day values (0..23) the strategy skips at
-    `_on_window_open`. Typically held constant across a grid — set
-    globally on the sweep config to suppress entries in known-bleed
-    cohorts surfaced by a prior cohort-gate run on train data. Empty by
-    default; the cohort gate still runs post-hoc regardless.
+    Polymorphic across Type 1 and Type 2 via `strategy_kind`. The Type-1-
+    shared parameters (margin/spread/max-entry/target/slope/cap and the
+    forbidden_utc_hours regime guard from Sprint 4 Day 8 Step 6) live at
+    the top; the Type-2-only fields (entry_after_seconds, regime band)
+    have Type-2-appropriate defaults and are ignored when strategy_kind=
+    "type1".
+
+    Defaulting strategy_kind to "type1" keeps every prior call site working
+    unchanged. Switching a grid to Type 2 is a `dataclasses.replace(cfg,
+    strategy_kind="type2")` on each config.
+
+    `forbidden_utc_hours` is Sprint 4 Day 8 Step 6: a set of UTC hour-of-
+    day values (0..23) the strategy skips inline. Both strategies honor
+    it via the same mechanism.
     """
+    # Shared across Type 1 and Type 2
     min_external_margin_pct: float = 0.005
     max_spread_cents: int = 10
     max_entry_price_cents: int = 85
@@ -48,9 +59,28 @@ class SweepConfig:
     confidence_slope: float = 10.0
     confidence_cap: float = 0.95
     forbidden_utc_hours: frozenset[int] = field(default_factory=frozenset)
+    # Polymorphism discriminator
+    strategy_kind: Literal["type1", "type2"] = "type1"
+    # Type-2-only (ignored when strategy_kind == "type1")
+    entry_after_seconds: int = 300
+    regime_min_yes_mid: int = 30
+    regime_max_yes_mid: int = 70
 
-    def make_strategy(self) -> Type1BtcWindowOpen:
-        """Mint a Type1BtcWindowOpen with this config's parameters."""
+    def make_strategy(self) -> Strategy:
+        """Mint the configured strategy with this point's parameters."""
+        if self.strategy_kind == "type2":
+            return Type2BtcMidWindow(
+                entry_after_seconds=self.entry_after_seconds,
+                regime_min_yes_mid=self.regime_min_yes_mid,
+                regime_max_yes_mid=self.regime_max_yes_mid,
+                min_external_margin_pct=self.min_external_margin_pct,
+                max_spread_cents=self.max_spread_cents,
+                max_entry_price_cents=self.max_entry_price_cents,
+                target_exit_cents=self.target_exit_cents,
+                confidence_slope=self.confidence_slope,
+                confidence_cap=self.confidence_cap,
+                forbidden_utc_hours=self.forbidden_utc_hours or None,
+            )
         return Type1BtcWindowOpen(
             min_external_margin_pct=self.min_external_margin_pct,
             max_spread_cents=self.max_spread_cents,

@@ -250,6 +250,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-trades-per-window", type=int, default=3,
                    help="Minimum Kalshi trades per window for inclusion in the "
                         "real-Kalshi loader (default 3; only used with --kalshi-db)")
+    # Strategy selection (Sprint 5)
+    p.add_argument("--strategy", default="type1", choices=["type1", "type2"],
+                   help="Which strategy class to evaluate (default: type1 — "
+                        "WindowOpen directional entry; type2 — mid-window "
+                        "directional entry with regime gate, Sprint 5 follow-"
+                        "up to the Type-1-broken-on-full-window-data finding).")
+    p.add_argument("--entry-after-seconds", type=int, default=300,
+                   help="Type 2 only: seconds into the window before the entry "
+                        "decision fires (default 300 = minute 5 of a 15-min "
+                        "KXBTC15M window). Applied uniformly across the grid.")
+    p.add_argument("--regime-min-yes-mid", type=int, default=30,
+                   help="Type 2 only: lower bound of the wide-regime yes_mid "
+                        "band at entry tick (default 30c). yes_mid below this "
+                        "-> tight regime, skip.")
+    p.add_argument("--regime-max-yes-mid", type=int, default=70,
+                   help="Type 2 only: upper bound of the wide-regime yes_mid "
+                        "band at entry tick (default 70c). yes_mid above this "
+                        "-> tight regime, skip.")
     # Sweep args
     p.add_argument("--grid", default="default", help="tiny|default|wide")
     p.add_argument("--min-trades", type=int, default=10,
@@ -328,6 +346,23 @@ def main(argv: list[str] | None = None) -> int:
         ]
         hours_str = ",".join(f"{h:02d}" for h in sorted(forbidden_hours))
         print(f"Regime guard: skipping entries at UTC hour(s) {{{hours_str}}}")
+    if args.strategy == "type2":
+        grid = [
+            dataclasses.replace(
+                cfg,
+                strategy_kind="type2",
+                entry_after_seconds=args.entry_after_seconds,
+                regime_min_yes_mid=args.regime_min_yes_mid,
+                regime_max_yes_mid=args.regime_max_yes_mid,
+            )
+            for cfg in grid
+        ]
+        print(
+            f"Strategy: Type 2 (mid-window) — entry_after={args.entry_after_seconds}s "
+            f"regime_band=[{args.regime_min_yes_mid},{args.regime_max_yes_mid}]"
+        )
+    else:
+        print("Strategy: Type 1 (window-open)")
     print(f"Sweeping {len(grid)} configs over {n_windows} windows...")
     report = run_full_pipeline(
         grid, windows,
