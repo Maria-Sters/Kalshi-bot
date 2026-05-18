@@ -36,7 +36,11 @@ from typing import Literal
 import duckdb
 
 from phantom.backtest.harness import BacktestWindow, TickPoint
-from phantom.backtest.loaders.binance_historical import DEFAULT_INTERVAL, read_klines
+from phantom.backtest.loaders.binance_historical import DEFAULT_INTERVAL
+from phantom.backtest.loaders.consensus_external import (
+    ExternalKlineSource,
+    lookup_consensus_at,
+)
 from phantom.strategy.tickers import parse_btc_threshold
 from phantom.strategy.view import ExternalSnapshot
 
@@ -185,8 +189,9 @@ def generate_real_kalshi_windows(
     end_ms: int,
     *,
     config: RealKalshiConfig | None = None,
+    external_sources: list[ExternalKlineSource] | None = None,
 ) -> RealKalshiDataset:
-    """Build BacktestWindows from real Kalshi trades + real Binance BTC.
+    """Build BacktestWindows from real Kalshi trades + real BTC external.
 
     Iterates every distinct ticker in the Kalshi `trades` table whose
     close-time falls within `[start_ms, end_ms]`. For each:
@@ -201,13 +206,24 @@ def generate_real_kalshi_windows(
          `min_trades_per_window`, skip.
       4. Build one `TickPoint` per trade with synthesized bid/ask
          (`_bid_ask_from_price`).
-      5. Read the Binance bar at `window_open_ms` for the
-         `external_at_open` price.
-      6. Read the Binance bar at `window_close_ms` for the resolution
+      5. Look up the consensus external BTC price at `window_open_ms`
+         (mean across all `external_sources`) for `external_at_open`.
+         `disagreement_bps` on the snapshot records cross-source spread.
+      6. Look up the consensus at `window_close_ms` for resolution
          truth (final BTC vs strike).
 
-    Windows where Binance data is missing at open or close are skipped
-    silently — same convention as Sprint 3's `hybrid.py`.
+    External-source semantics:
+      - If `external_sources` is provided, it's used directly. This is
+        the Sprint 5 Step B path: pass `[binance, coinbase]` for a
+        BRTI-proxy consensus.
+      - If `external_sources` is None (backward compat), the loader
+        builds a 1-element list from `binance_conn` + `config.binance_*`.
+        Identical behavior to the v1 single-source loader.
+
+    Windows where NO external source has data at open or close are
+    skipped silently — same convention as Sprint 3's `hybrid.py`.
+    Windows where SOME sources are missing but at least one is present
+    still resolve (mean across available sources).
     """
     if start_ms > end_ms:
         raise ValueError(f"start_ms ({start_ms}) > end_ms ({end_ms})")
@@ -219,6 +235,22 @@ def generate_real_kalshi_windows(
     if cfg.min_trades_per_window < 1:
         raise ValueError(
             f"min_trades_per_window must be >=1, got {cfg.min_trades_per_window}"
+        )
+
+    # Backward compat: if no external_sources passed, derive from
+    # binance_conn + config (the v1 single-source path).
+    if external_sources is None:
+        external_sources = [
+            ExternalKlineSource(
+                conn=binance_conn,
+                symbol=cfg.binance_symbol,
+                interval=cfg.binance_interval,
+                name="binance",
+            ),
+        ]
+    if not external_sources:
+        raise ValueError(
+            "external_sources must be non-empty (or omitted to use binance_conn)"
         )
 
     markets_index = _load_markets_index(kalshi_conn)
@@ -281,36 +313,17 @@ def generate_real_kalshi_windows(
                 sequence=idx + 1,
             ))
 
-        # Look up Binance BTC at window_open_ms and window_close_ms.
-        # Use a small lookback to find the nearest bar at or before each
-        # timestamp (Binance 1m bars; window edges may not align exactly).
-        binance_bars = read_klines(
-            binance_conn, cfg.binance_symbol,
-            open_ms - 5 * 60_000,  # 5-minute lookback before open
-            close_ms + 5 * 60_000,  # 5-minute lookahead after close
-            interval=cfg.binance_interval,
-        )
-        if len(binance_bars) < 2:
-            continue
-        # Initial: most recent bar at or before window_open_ms.
-        initial = None
-        for b in binance_bars:
-            if b.open_ms <= open_ms:
-                initial = b
-            else:
-                break
-        # Final: most recent bar at or before window_close_ms.
-        final = None
-        for b in binance_bars:
-            if b.open_ms <= close_ms:
-                final = b
-            else:
-                break
-        if initial is None or final is None:
+        # Consensus external lookup at window-open and window-close.
+        # When >1 external source contributes, `price` is the mean and
+        # `disagreement_bps` records max source-to-mean deviation, so a
+        # strategy can choose to skip windows with wide divergence.
+        initial_lookup = lookup_consensus_at(external_sources, open_ms)
+        final_lookup = lookup_consensus_at(external_sources, close_ms)
+        if initial_lookup is None or final_lookup is None:
             continue
 
-        initial_btc = initial.close_price
-        final_btc = final.close_price
+        initial_btc = initial_lookup.price
+        final_btc = final_lookup.price
         resolution: Literal["yes", "no"] = (
             "yes" if final_btc > strike_usd else "no"
         )
@@ -319,7 +332,7 @@ def generate_real_kalshi_windows(
             price=initial_btc,
             ts=open_ms / 1000.0,
             recent_prices=(),
-            disagreement_bps=0,
+            disagreement_bps=initial_lookup.disagreement_bps,
             healthy=True,
         )
 

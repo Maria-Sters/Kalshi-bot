@@ -746,3 +746,149 @@ def test_mixed_series_dataset_handles_both_window_sizes() -> None:
     wth = by_ticker[th_ticker]
     assert w15.window_close_at - w15.window_open_at == 900.0
     assert wth.window_close_at - wth.window_open_at == 3600.0
+
+
+# -------------------- Sprint 5 Step B: external_sources consensus --------------------
+
+
+def test_external_sources_consensus_external_at_open_uses_mean() -> None:
+    """Explicit external_sources averages Binance + Coinbase at window open."""
+    from phantom.backtest.loaders.coinbase_historical import (
+        insert_klines as cb_insert_klines,
+    )
+    from phantom.backtest.loaders.coinbase_historical import (
+        open_coinbase_db,
+    )
+    from phantom.backtest.loaders.consensus_external import ExternalKlineSource
+
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    coinbase = open_coinbase_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000,
+            price_cents=price,
+        )
+
+    # Binance bars all 90,000; Coinbase bars all 90,200.
+    # Consensus at open = mean(90000, 90200) = 90100.
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, bar_count=90,
+        prices=[90_000.0] * 90,
+    )
+    cb_records = [
+        KlineRecord(
+            symbol="BTC-USD", interval="1m",
+            open_ms=open_ms - 5 * 60_000 + i * 60_000,
+            open_price=90_200.0, high_price=90_200.0, low_price=90_200.0,
+            close_price=90_200.0, volume=1.0,
+        )
+        for i in range(90)
+    ]
+    cb_insert_klines(coinbase, cb_records)
+
+    sources = [
+        ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance"),
+        ExternalKlineSource(conn=coinbase, symbol="BTC-USD", name="coinbase"),
+    ]
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+        external_sources=sources,
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    # Mean of 90000 + 90200 = 90100.
+    assert w.external_at_open.price == 90_100.0
+    # Disagreement: max dev from mean = 100, 100/90100 = ~11.1 bps.
+    assert 5 <= w.external_at_open.disagreement_bps <= 20
+
+
+def test_external_sources_omitted_uses_binance_backward_compat() -> None:
+    """When external_sources is None, behavior matches the v1 single-source path."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000,
+            price_cents=price,
+        )
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, bar_count=90,
+        prices=[91_500.0] * 90,
+    )
+
+    # No external_sources passed; loader should use binance_conn implicitly.
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    # Single source → external matches Binance, disagreement = 0.
+    assert w.external_at_open.price == 91_500.0
+    assert w.external_at_open.disagreement_bps == 0
+
+
+def test_external_sources_empty_list_raises() -> None:
+    """Explicit empty list is a configuration error."""
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    with pytest.raises(ValueError, match="external_sources"):
+        generate_real_kalshi_windows(
+            kalshi, binance,
+            _at(2026, 5, 1), _at(2026, 5, 14),
+            external_sources=[],
+        )
+
+
+def test_external_sources_one_present_one_missing_still_resolves() -> None:
+    """If Coinbase has a gap but Binance covers, the window still resolves."""
+    from phantom.backtest.loaders.coinbase_historical import open_coinbase_db
+    from phantom.backtest.loaders.consensus_external import ExternalKlineSource
+
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    coinbase = open_coinbase_db(":memory:")  # empty — no bars seeded
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000,
+            price_cents=price,
+        )
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, bar_count=90,
+        prices=[92_345.0] * 90,
+    )
+
+    sources = [
+        ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance"),
+        ExternalKlineSource(conn=coinbase, symbol="BTC-USD", name="coinbase"),
+    ]
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+        external_sources=sources,
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    # Only Binance contributed → price = Binance's, disagreement 0.
+    assert w.external_at_open.price == 92_345.0
+    assert w.external_at_open.disagreement_bps == 0
