@@ -66,8 +66,23 @@ class Frame:
 
     @property
     def sequence(self) -> int | None:
-        msg = self.payload.get("msg") or {}
-        seq = msg.get("seq")
+        """Per-channel sequence number for the L2 dedupe gate.
+
+        Kalshi's WS schema puts `seq` at the TOP level of the payload,
+        not nested in `msg` (verified by direct probe 2026-05-18 against
+        api.elections.kalshi.com — orderbook_snapshot and orderbook_delta
+        frames both carry seq at the top alongside `type`, `sid`).
+
+        Sprint 1 fixtures and the demo schema appear to have nested
+        seq inside msg, which is why the parser was originally written
+        to look there. The prod schema does not match. We check both
+        locations to be safe across schema rotations — top level first
+        because that's what prod returns.
+        """
+        seq = self.payload.get("seq")
+        if seq is None:
+            msg = self.payload.get("msg") or {}
+            seq = msg.get("seq")
         return int(seq) if seq is not None else None
 
     @property

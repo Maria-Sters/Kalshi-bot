@@ -268,6 +268,73 @@ def test_classify_propagates_received_at_ms_from_frame() -> None:
     assert out.received_at_ms == pinned_ms
 
 
+def test_frame_sequence_prod_schema_top_level() -> None:
+    """Kalshi prod WS puts `seq` at the top of payload alongside `type`.
+
+    Pool's L2 dedupe needs (market_ticker, sequence). If sequence
+    parsing fails for the prod schema, every tick post-snapshot gets
+    silently dropped — the bug behind Step A v1.1's 0-accepted-tick
+    result on 2026-05-18. Probe captured the schema directly:
+
+        {"type": "orderbook_delta", "sid": 1, "seq": 2,
+         "msg": {"market_ticker": "...", ...}}
+    """
+    from phantom.kalshi.pool.frame import Frame
+    frame = Frame(
+        conn_id="c", received_at=0.0,
+        payload={
+            "type": "orderbook_delta", "sid": 1, "seq": 7,
+            "msg": {"market_ticker": "KXBTC15M-X"},
+        },
+    )
+    assert frame.sequence == 7
+    assert frame.market_ticker == "KXBTC15M-X"
+
+
+def test_frame_sequence_legacy_schema_inside_msg() -> None:
+    """Backward compat: older fixtures + demo schema nest seq inside msg.
+
+    The Sprint 1 ws_streams fixtures (kalshi_orderbook_snapshot/delta)
+    use this shape; we keep the fallback so 8+ months of existing tests
+    don't regress.
+    """
+    from phantom.kalshi.pool.frame import Frame
+    frame = Frame(
+        conn_id="c", received_at=0.0,
+        payload={
+            "type": "orderbook_delta",
+            "msg": {"market_ticker": "X", "seq": 11},
+        },
+    )
+    assert frame.sequence == 11
+
+
+def test_frame_sequence_top_level_wins_over_msg() -> None:
+    """When both locations have seq (unusual), the top-level value wins.
+
+    Prevents an off-by-one if Kalshi ever ships an asymmetric schema
+    during rotation. Production schema is the authoritative source.
+    """
+    from phantom.kalshi.pool.frame import Frame
+    frame = Frame(
+        conn_id="c", received_at=0.0,
+        payload={
+            "type": "orderbook_delta", "seq": 99,
+            "msg": {"market_ticker": "X", "seq": 1},
+        },
+    )
+    assert frame.sequence == 99
+
+
+def test_frame_sequence_returns_none_when_missing_both_locations() -> None:
+    from phantom.kalshi.pool.frame import Frame
+    frame = Frame(
+        conn_id="c", received_at=0.0,
+        payload={"type": "orderbook_delta", "msg": {"market_ticker": "X"}},
+    )
+    assert frame.sequence is None
+
+
 def test_frame_and_accepted_tick_default_received_at_ms_to_current_wallclock() -> None:
     """When the field isn't set, default_factory captures epoch ms at construction.
 
