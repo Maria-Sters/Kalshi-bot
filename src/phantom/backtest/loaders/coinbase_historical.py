@@ -54,6 +54,11 @@ _INTERVAL_TO_SECONDS = {
 }
 MAX_CANDLES_PER_REQUEST = 300
 DEFAULT_REQUEST_DELAY_SECONDS = 0.1
+# If this many chunks in a row return zero candles, assume we've passed
+# the end of available data and stop the loop. Tuned for the BTC-USD
+# 1m series: empirical gaps are short (single chunks), longer outages
+# are likely the end of the cached history.
+MAX_CONSECUTIVE_EMPTY_CHUNKS = 10
 
 
 # Schema mirrors binance_historical.INIT_SQL exactly so the two caches
@@ -198,6 +203,16 @@ class CoinbaseHistoricalClient:
         `300 * granularity_seconds` to stay under the cap. The internal
         chunking is the same shape as Binance's, just sized for
         Coinbase's smaller per-request limit.
+
+        Empty-page handling: Coinbase's BTC-USD history does contain
+        genuine gaps (e.g. 2026-05-08 01:17 - 07:47 has zero candles —
+        confirmed via direct probe). A v1 of this loop terminated on
+        the first empty page, which silently truncated the cache at the
+        first gap. The current loop advances `cursor` by the full chunk
+        window on empty and continues; a structured warning is emitted
+        per gap. We additionally bail out after
+        `MAX_CONSECUTIVE_EMPTY_CHUNKS` consecutive empties to avoid
+        spinning on a sustained outage at the end of the range.
         """
         granularity_s = _INTERVAL_TO_SECONDS.get(interval)
         if granularity_s is None:
@@ -205,21 +220,44 @@ class CoinbaseHistoricalClient:
         # Each chunk covers at most 300 candles. Add a small safety margin.
         chunk_window_ms = (MAX_CANDLES_PER_REQUEST - 1) * granularity_s * 1000
 
+        granularity_ms = granularity_s * 1000
         out: list[KlineRecord] = []
         cursor = start_ms
+        consecutive_no_progress = 0
         while cursor <= end_ms:
             slice_end = min(cursor + chunk_window_ms, end_ms)
             page = await self.fetch_page(
                 product_id, cursor, slice_end, interval=interval,
             )
-            if not page:
-                break
+            # "No progress" = empty chunk OR a chunk where the newest
+            # candle is before our cursor (resume boundary returned
+            # the duplicate candle we already cached). Both advance
+            # cursor past the chunk window and continue.
+            last_open_ms = page[-1].open_ms if page else -1
+            if not page or last_open_ms < cursor:
+                consecutive_no_progress += 1
+                log.warning(
+                    "coinbase_empty_chunk",
+                    product=product_id, interval=interval,
+                    chunk_start_ms=cursor, chunk_end_ms=slice_end,
+                    page_size=len(page),
+                    consecutive_no_progress=consecutive_no_progress,
+                )
+                if consecutive_no_progress >= MAX_CONSECUTIVE_EMPTY_CHUNKS:
+                    log.warning(
+                        "coinbase_giving_up_at_empty_streak",
+                        product=product_id,
+                        cursor_ms=cursor, end_ms=end_ms,
+                        consecutive_no_progress=consecutive_no_progress,
+                    )
+                    break
+                cursor = slice_end + granularity_ms
+                if request_delay_seconds > 0:
+                    await asyncio.sleep(request_delay_seconds)
+                continue
+            consecutive_no_progress = 0
             out.extend(page)
-            last_open_ms = page[-1].open_ms
-            if last_open_ms <= cursor:
-                # Defensive: stale page; stop to avoid loop.
-                break
-            cursor = last_open_ms + (granularity_s * 1000)
+            cursor = last_open_ms + granularity_ms
             if request_delay_seconds > 0:
                 await asyncio.sleep(request_delay_seconds)
         return out
@@ -347,7 +385,14 @@ async def fetch_range_to_cache(
     if resume:
         last = get_last_fetched_ms(conn, product_id, interval)
         if last is not None and last >= start_ms:
-            start_ms = last + 1
+            granularity_s = _INTERVAL_TO_SECONDS.get(interval)
+            if granularity_s is None:
+                raise ValueError(f"unsupported interval {interval!r}")
+            # Advance one full candle past the last cached open_ms.
+            # Bumping by just 1ms would let Coinbase round-down on its
+            # seconds parameter and return the duplicate boundary candle,
+            # which triggers the no-progress guard.
+            start_ms = last + (granularity_s * 1000)
     if start_ms > end_ms:
         log.info(
             "coinbase_fetch_skip",

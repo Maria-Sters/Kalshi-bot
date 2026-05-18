@@ -214,6 +214,11 @@ async def test_fetch_range_paginates_across_300_candle_chunks() -> None:
 
 @pytest.mark.asyncio
 async def test_fetch_range_stops_on_empty_page() -> None:
+    """Single-chunk range that returns empty → empty result (not infinite loop).
+
+    On an all-empty range smaller than the chunk window, the loop advances
+    cursor past end_ms on the first empty chunk and exits cleanly.
+    """
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[])
 
@@ -223,6 +228,67 @@ async def test_fetch_range_stops_on_empty_page() -> None:
         request_delay_seconds=0,
     )
     assert result == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_range_skips_empty_gap_then_finds_data() -> None:
+    """Coinbase has genuine mid-range gaps (e.g. 2026-05-08 01:17-07:47).
+
+    A v1 of fetch_range terminated on the first empty page, silently
+    truncating the cache at every gap. The fix: skip empty chunks and
+    continue until cursor passes end_ms or the empty-streak guard fires.
+
+    Property under test: after seeing an empty page, fetch_range issues
+    at least one more request (does not break on first empty).
+    """
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        # Call #2 returns empty (the "gap"); all other calls return 1 candle.
+        if call_count["n"] == 2:
+            return httpx.Response(200, json=[])
+        start_s = int(request.url.params["start"])
+        # Return a candle 1 min into the chunk so cursor advances past start.
+        return httpx.Response(200, json=[_candle(start_s + 60, price=90_000)])
+
+    client = make_client(handler)
+    chunk_window_ms = 299 * 60_000  # ~5h
+    start_ms = 1_700_000_000_000
+    end_ms = start_ms + 4 * chunk_window_ms  # enough for >2 chunks
+
+    result = await client.fetch_range(
+        "BTC-USD", start_ms, end_ms, request_delay_seconds=0,
+    )
+    # v1 (buggy): call_count == 2, result empty after the gap.
+    # Fix: at least one more request was issued after the empty page.
+    assert call_count["n"] >= 3
+    assert len(result) >= 2
+
+
+@pytest.mark.asyncio
+async def test_fetch_range_bails_after_max_consecutive_empties() -> None:
+    """Bail out instead of spinning forever on a sustained outage."""
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call_count["n"] += 1
+        return httpx.Response(200, json=[])
+
+    client = make_client(handler)
+    # Range big enough that >10 chunks fit — would loop 50+ times without
+    # the MAX_CONSECUTIVE_EMPTY_CHUNKS guard.
+    chunk_window_ms = 299 * 60_000
+    start_ms = 1_700_000_000_000
+    end_ms = start_ms + 50 * chunk_window_ms
+
+    result = await client.fetch_range(
+        "BTC-USD", start_ms, end_ms, request_delay_seconds=0,
+    )
+    # Stops at MAX_CONSECUTIVE_EMPTY_CHUNKS (10) — plus the chunk that
+    # triggered the bail, so up to ~10 calls, not 50.
+    assert result == []
+    assert call_count["n"] <= 12  # 10 + a safety margin
 
 
 # -------------------- DuckDB cache --------------------
