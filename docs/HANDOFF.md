@@ -1,4 +1,4 @@
-# Handoff — Sprint 5 Day 6: Step A pilot blocked on pool frame-loss; Coinbase data banked
+# Handoff — Sprint 5 Day 6: Step A pilot UNBLOCKED (schema fix), Coinbase data banked
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
@@ -13,12 +13,13 @@
 > **Day 6 highlights (2026-05-18):**
 > - **Coinbase backfill complete:** 18,318 candles spanning 2026-05-02 to 2026-05-15 (97.8% of expected; remainder is genuine Coinbase data gaps). Data lives at `data/coinbase.duckdb`. Step B foundation is now BANKED and consensus-external loader work is unblocked.
 > - **Coinbase loader fix (`30c9c38`):** the first backfill attempt revealed three runtime defects (mid-range data gaps terminating the loop; resume boundary returning duplicate; over-aggressive defensive break). All fixed + tested. 933→935 tests.
-> - **Step A pilot diagnostic complete:** bypass probe confirms WS auth + subscription + delivery work (1 connection = 11,748 frames in 60s = ~196 fps). Pool's `conn._run` wraps the same KalshiWS but receives only 1 frame per connection (the snapshot, then nothing). The reaper churn was a symptom (default jitter_grace=8s killed conns before they got data); v1.1 (`5a39729`) tuned reaper + added heartbeat — but **the underlying frame-loss is unfixed**. Root cause is between `websockets.ClientConnection`'s async-iteration and `conn._run`'s `queue.put`, NOT in WS auth/subscription. **Open question for next session.**
+> - **Step A v1.1 (`5a39729`):** reaper tuning (jitter_grace=300, spawn_cycle=120) + heartbeat log + n=1 default. Fixed the visible reaper churn but pool's frame-loss persisted.
+> - **Step A unblocked (`3fd47ae`):** the second debug pass nailed the root cause — `Frame.sequence` looked at `payload["msg"]["seq"]` but Kalshi prod puts `seq` at the TOP level of payload alongside `type` and `sid`. With sequence=None, L2 dedupe silently dropped every tick. Fixed via dual-location lookup (prod top-level first, legacy msg fallback). Smoke 90s post-fix: **accepted=10,121 in 60s** (~169 fps), 4 Parquet partition files (0.52 MB) written to `data/orderbook/`. Pilot can now run productively.
 
-**Last touched:** 2026-05-18 (Day 6 — Coinbase data banked, Coinbase loader fixed, Step A v1.1 diagnostic in place but pool frame-loss unresolved)
-**Last commit:** `5a39729` — `fix(scripts): Step A v1.1 - reaper tuning + heartbeat + n=1 default`
-**Branch state:** 56 commits ahead of `origin/main`
-**Tests:** 935 passing, ruff clean
+**Last touched:** 2026-05-18 (Day 6 — Step A frame-loss debugged and fixed, smoke producing data, 6h pilot unblocked)
+**Last commit:** `3fd47ae` — `fix(pool): Frame.sequence reads prod schema (seq at top level, not in msg)`
+**Branch state:** 58 commits ahead of `origin/main`
+**Tests:** 939 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -35,7 +36,8 @@
 | `b31dfee` | HANDOFF update — Sprint 5 Days 4-5 state + Step A operator runbook |
 | `2d1144f` | Sprint 5 **Step A v1** — multi-market live orderbook capture launcher + 25 tests. Pool-per-market pattern subscribing the Sprint 1 6-layer pool to all active KXBTC15M markets; writes orderbook_delta to `data/orderbook/`. |
 | `30c9c38` | Day 6 — **Coinbase loader fix**: real-world data gaps + resume boundaries. Backfill 8,717→18,318 candles (full May 2-15 range, 97.8% coverage). +2 tests. `data/coinbase.duckdb` is now production-ready for Step B integration. |
-| `5a39729` | Day 6 — **Step A v1.1**: reaper tuning (jitter_grace=300, spawn_cycle=120) + n=1 default + heartbeat log. Fixes reaper churn but pool's `conn._run` still receives only 1 frame per connection vs probe's 196 fps. Open question for next session. |
+| `5a39729` | Day 6 — **Step A v1.1**: reaper tuning (jitter_grace=300, spawn_cycle=120) + n=1 default + heartbeat log. Fixes reaper churn (connections now stable). |
+| `3fd47ae` | Day 6 — **Pool frame-loss root cause fixed**: `Frame.sequence` now reads top-level `seq` (Kalshi prod schema) with msg fallback. L2 dedupe was silently dropping every tick because sequence=None. 90s smoke post-fix: accepted=10,121 in 60s (~169 fps), 4 Parquet partitions written. Pilot is unblocked. |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -60,35 +62,32 @@ The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val
 
 **Strategic direction (recorded 2026-05-17):** user picked #4 pure arbitrage as primary, #3 settlement-source-aware external in parallel. The arb engine and the BRTI-proxy external feed each other — better external pricing tightens "fair value" bounds for arb decisions. Constraints: TUI-only (no HTTP server per PDF security argument), execution-speed focus, high-liquidity contracts.
 
-### Step A — Live orderbook capture launcher — **SHIPPED but PILOT BLOCKED**
+### Step A — Live orderbook capture launcher — **SHIPPED + PILOT UNBLOCKED**
 
-`scripts/capture_orderbook.py` is the multi-market launcher (`2d1144f` v1; `5a39729` v1.1 with reaper tuning + heartbeat). Pool-per-market pattern (Pool's `markets` list is fixed at construction). Pure `compute_discovery_actions` decision function + `MarketWorker` lifecycle + `run_one_discovery_step` orchestration + `discovery_loop` long-runner. 27 tests using `httpx.MockTransport` for REST stub + `FakeWS` for the WS stub.
+`scripts/capture_orderbook.py` is the multi-market launcher (`2d1144f` v1; `5a39729` v1.1 with reaper tuning + heartbeat; `3fd47ae` schema fix). Pool-per-market pattern (Pool's `markets` list is fixed at construction). Pure `compute_discovery_actions` decision function + `MarketWorker` lifecycle + `run_one_discovery_step` orchestration + `discovery_loop` long-runner. 27 tests using `httpx.MockTransport` for REST stub + `FakeWS` for the WS stub.
 
-**Day 6 pilot attempt result: ZERO orderbook data produced over 8 minutes.** Bypass probe (1 KalshiWS subscribed to orderbook_delta for the same active market) gets 11,748 frames in 60s = 196 fps. Same auth, same channel, same market. The pool's `conn._run` somehow stops receiving after frame #1 (the orderbook_snapshot). v1.1 fixed the reaper-induced churn (connections now stay alive for the duration) but did NOT fix the per-connection frame-loss.
+**Day 6 debugging arc that led to the fix:**
 
-**TOP PRIORITY FOR NEXT SESSION — debug the pool frame-loss:**
+1. Bypass probe (single `KalshiWS` direct): 11,748 frames in 60s ✓ → auth + subscription + channel are fine.
+2. `ManagedConnection` probe (the pool's per-conn wrapper): 4,448 frames in 30s ✓ → wrapper works, ruling out asyncio/queue/context-manager theories.
+3. With `ManagedConnection` delivering frames but `pool.metrics.accepted` stuck at 0, the only explanation left was a silent drop inside `_classify`. Inspection: L2 dedupe needs `(market_ticker, sequence)`; sequence was returning `None` because `Frame.sequence` looked in `payload["msg"]["seq"]` but Kalshi prod returns `seq` at the top level of the payload, alongside `type` and `sid`.
+4. Fix (`3fd47ae`): dual-location lookup, prod top-level first, legacy `msg.seq` fallback. **90s prod smoke post-fix: accepted=10,121 in 60s** (~169 fps), **4 Parquet partition files (0.52 MB) written** to `data/orderbook/date=2026-05-18/market=KXBTC15M-26MAY181315-15/`.
 
-1. **Instrument `conn._run` to log every frame received.** Currently it silently pushes to `pool.raw_frames`; we have no per-frame visibility. Add a structured log at received-frame level (debug or low-cardinality info). 5-minute run should show whether deltas reach `conn._run` at all.
-2. **If `conn._run` logs many frames but `pool.metrics.accepted` stays at 0** → the frame is being silently dropped in `_classify`. Most likely: `frame.conn_id` not in `self._connections` (race during cull). Check by sampling `frame.conn_id` and `self._connections` keys during drain.
-3. **If `conn._run` only logs 1 frame total** → the issue is between `websockets.ClientConnection.__aiter__` and the wrapper. Compare against the bypass probe's exact code path. Could be Python asyncio scheduling, queue backpressure (unlikely with maxsize=10_000), or a subtle context-manager issue.
-4. **Reproducer**: bypass probe lives at `~/projects/phantom-copy/.scratch_ws_probe.py` (committed history — recreate via the snippet in Day 6 journal section once written).
-
-**Operator action for next session (after the frame-loss is debugged):**
+**TOP PRIORITY FOR NEXT SESSION — run the 6h pilot.** All prerequisites met:
 
 ```powershell
 # Pre-flight
 Get-Content .env | Select-String "^PHANTOM_ENV"    # expect: PHANTOM_ENV=prod
 Test-Path C:\Users\Tulu\keys\kalshi_prod.pem        # expect: True
 
-# Smoke (90s) — confirm fix works before committing to 6h
+# Optional: re-confirm with a 90s smoke
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 $env:PYTHONUTF8 = "1"
 uv run python scripts/capture_orderbook.py --duration 90 --discovery-interval 30 `
     > data\capture_smoke_$(Get-Date -Format 'yyyyMMdd_HHmmss').log 2>&1
-
 # Expected: heartbeat shows accepted > 0 and rising; data/orderbook/date=.../ files appear.
 
-# 6h pilot (only after smoke confirms data flow)
+# 6h pilot
 uv run python scripts/capture_orderbook.py --duration 21600 `
     > data\capture_pilot_$(Get-Date -Format 'yyyyMMdd_HHmmss').log 2>&1
 ```
@@ -877,6 +876,8 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+3fd47ae  fix(pool): Frame.sequence reads prod schema (seq at top level, not in msg)
+6e7e5d1  docs(handoff): Day 6 - Coinbase banked, Step A pilot blocked on pool frame-loss
 5a39729  fix(scripts): Step A v1.1 - reaper tuning + heartbeat + n=1 default
 30c9c38  fix(backtest): Coinbase loader handles real-world data gaps + resume boundaries
 c0d37e1  docs(handoff): Step A shipped; pilot + Step B integration are now next
@@ -938,4 +939,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. **Day 6** banked the Coinbase data (`30c9c38` fix → 18,318 candles, May 2-15, ready for Step B consensus integration), then attempted the Step A pilot and discovered a pool-level frame-loss issue: the WS-level probe gets 196 fps from a single connection, but the pool's `conn._run` receives only 1 frame per connection (the snapshot). Step A v1.1 (`5a39729`) added reaper tuning + heartbeat to make the issue visible, but the underlying frame-loss is unfixed. **Top priority next session is debugging the pool frame-loss before any pilot run.** 935 tests all-green, ruff clean, 56 commits ahead of `origin/main`.
+That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. **Day 6** banked the Coinbase data (`30c9c38` fix → 18,318 candles, May 2-15, ready for Step B consensus integration), shipped Step A v1.1 (`5a39729`) with the reaper-churn fix + heartbeat, then nailed the silent frame-loss root cause: `Frame.sequence` was reading `payload["msg"]["seq"]` but Kalshi prod returns `seq` at the top level. **Fix (`3fd47ae`)** + 90s prod smoke = accepted=10,121 in 60s, 4 Parquet partitions written. **Top priority next session is the 6h pilot** — capture the data, then consensus-external loader (Step B integration) on the banked Coinbase + new orderbook data, then arb-detection strategy. 939 tests all-green, ruff clean, 58 commits ahead of `origin/main`.
