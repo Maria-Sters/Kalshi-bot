@@ -10,10 +10,10 @@
 >
 > **User strategic direction (carry forward):** primary path is #4 pure arbitrage (Step A — live orderbook capture); in parallel #3 settlement-source-aware external (Step B — Coinbase + Binance consensus). TUI-only, no HTTP server. High-liquidity contracts only. Whale tracking / copy trading / leaderboard scraping is in the backlog (Kalshi public API exploration, not yet started).
 
-**Last touched:** 2026-05-18 (Sprint 5 Day 5 — Coinbase loader shipped; Step A multi-market launcher remains for next session)
-**Last commit:** `1be47e4` — `feat(backtest): Coinbase historical candle loader (BRTI-proxy foundation)`
-**Branch state:** 51 commits ahead of `origin/main`
-**Tests:** 906 passing, ruff clean
+**Last touched:** 2026-05-18 (Sprint 5 Days 1-5 shipped + Step A multi-market launcher landed; Coinbase backfill is operator-runnable; arb-strategy work waits on orderbook data being banked)
+**Last commit:** `2d1144f` — `feat(scripts): Sprint 5 Step A - multi-market live orderbook capture launcher`
+**Branch state:** 53 commits ahead of `origin/main`
+**Tests:** 931 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -27,6 +27,8 @@
 | `ce1604d` | Type 2 train-cohort diagnostic + Day 3 docs (the finding that killed Type 2) |
 | `af84a50` | Day 4 arbitrage probe (`scripts/probe_arbitrage.py`) — D1-D4 diagnostics; no clean trade-only arb signal in v2 data; orderbook capture required |
 | `1be47e4` | Day 5 Coinbase historical loader + driver + 21 tests — BRTI-proxy foundation (Step B groundwork) |
+| `b31dfee` | HANDOFF update — Sprint 5 Days 4-5 state + Step A operator runbook |
+| `2d1144f` | Sprint 5 **Step A** — multi-market live orderbook capture launcher + 25 tests. Pool-per-market pattern subscribing the Sprint 1 6-layer pool to all active KXBTC15M markets; writes orderbook_delta to `data/orderbook/`. Operator runs `uv run python scripts/capture_orderbook.py --duration 21600` for the 6h pilot. |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -47,17 +49,34 @@ The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val
 
 **Sprint 4 acceptance #2 addendum (updated):** With Sprint 5 hindsight, both Type 1 AND Type 2 fail when stress-tested against full-window data. The BTC-vs-strike directional architecture doesn't have edge on KXBTC15M.
 
-## What's next (Sprint 5 Days 6+) — Step A is the engineering surface
+## What's next (Sprint 5 Days 6+) — Step A shipped, now run the pilot + Step B integration
 
 **Strategic direction (recorded 2026-05-17):** user picked #4 pure arbitrage as primary, #3 settlement-source-aware external in parallel. The arb engine and the BRTI-proxy external feed each other — better external pricing tightens "fair value" bounds for arb decisions. Constraints: TUI-only (no HTTP server per PDF security argument), execution-speed focus, high-liquidity contracts.
 
-### Step A — Live orderbook capture (multi-market launcher) — **TOP PRIORITY**
+### Step A — Live orderbook capture launcher — **SHIPPED (`2d1144f`)**
 
-The Day 4 arb probe (`af84a50`) confirmed: trade prints alone don't expose arb signal. Trade-time mid-prices on KXBTC15M oscillate too fast and the prints are too sparse mid-window. **What we don't have is the standing book** (best bid / best ask depths per side). That's where mispricing lives — wide spreads where one side is parked away from fair value, crossable ladders that get hit by a smarter participant before us.
+`scripts/capture_orderbook.py` is the multi-market launcher. Pool-per-market pattern (Pool's `markets` list is fixed at construction). Pure `compute_discovery_actions` decision function + `MarketWorker` lifecycle + `run_one_discovery_step` orchestration + `discovery_loop` long-runner. 25 tests using `httpx.MockTransport` for REST stub + `FakeWS` for the WS stub.
 
-The Sprint 1 6-layer hardened WebSocket pool (`src/phantom/kalshi/pool.py`) already does this for a single market. **Step A is the multi-market launcher** that subscribes the pool to N high-liquidity KXBTC15M markets simultaneously and writes their orderbook deltas to Parquet via the existing `ParquetRecorder`.
+**Operator action — 6h pilot (TOP PRIORITY for next session):**
 
-**Design notes for next session:**
+```powershell
+# Pre-flight
+Get-Content .env | Select-String "^PHANTOM_ENV"    # expect: PHANTOM_ENV=prod
+Test-Path C:\Users\Tulu\keys\kalshi_prod.pem        # expect: True
+
+# Pilot run
+$env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
+$env:PYTHONUTF8 = "1"
+uv run python scripts/capture_orderbook.py --duration 21600 `
+    2>&1 | Tee-Object -FilePath data/capture_pilot_$(Get-Date -Format 'yyyyMMdd_HHmmss').log
+```
+
+Acceptance checks (see commit `2d1144f` message for the full spec):
+1. 4+ markets' full lifetimes captured into `data/orderbook/date=YYYY-MM-DD/market=KXBTC15M-.../part-*.parquet`
+2. Per-market trade counts within 5% of `/markets/trades` paginated total for the same window
+3. Orderbook reconstruction yields non-empty `(bid_levels, ask_levels)` for ≥90% of open-market seconds
+
+**Original Step A design notes (preserved for reference; superseded by the shipped script):**
 
 1. **Discovery loop.** Every ~60 seconds (or on schedule), call `list_active_markets(series="KXBTC15M")` to get the currently-open 15-min windows. KXBTC15M opens a new market every 15 min on a fixed grid; at any time there are ~1-2 active windows. Subscribe the pool to all active markets via `subscribe_markets(tickers=[...])`.
 2. **High-liquidity filter.** Once we have ~12-24h of multi-market data we can rank tickers by `cum_volume_cents` and prioritize the top-quartile. For the first launch, take every active KXBTC15M market — it's only ~2 concurrent subscriptions worth of WS load.
@@ -839,6 +858,8 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+2d1144f  feat(scripts): Sprint 5 Step A - multi-market live orderbook capture launcher
+b31dfee  docs(handoff): Sprint 5 Days 4-5 + Step A operator runbook
 1be47e4  feat(backtest): Coinbase historical candle loader (BRTI-proxy foundation)
 af84a50  diag: arb probe on v2 data - no trade-only signal; orderbook capture needed
 ce1604d  docs+diag: Sprint 5 Day 3 - Type 2 has no edge either; both gates story revised
@@ -895,4 +916,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. Day 4 probe (`af84a50`) confirmed trade-only arb has no clean signal — orderbook capture is required. Day 5 (`1be47e4`) shipped the Coinbase historical loader as Step B's foundation. **Step A (multi-market live orderbook capture) is the next engineering surface and the top priority for next session.** Coinbase backfill is operator-runnable right now (~1-2h, no Claude session needed). 906 tests all-green, ruff clean, 51 commits ahead of `origin/main`.
+That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. Day 4 probe (`af84a50`) confirmed trade-only arb has no clean signal. Day 5 (`1be47e4`) shipped the Coinbase historical loader as Step B's foundation. **Step A (`2d1144f`) shipped the multi-market live orderbook capture launcher — `scripts/capture_orderbook.py`.** Next session's top priority is operator-running the 6-hour pilot + Coinbase backfill in parallel; after that comes the consensus-external loader (Step B integration) and the arb-detection strategy on banked orderbook data. 931 tests all-green, ruff clean, 53 commits ahead of `origin/main`.
