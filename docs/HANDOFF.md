@@ -15,11 +15,14 @@
 > - **Coinbase loader fix (`30c9c38`):** the first backfill attempt revealed three runtime defects (mid-range data gaps terminating the loop; resume boundary returning duplicate; over-aggressive defensive break). All fixed + tested. 933→935 tests.
 > - **Step A v1.1 (`5a39729`):** reaper tuning (jitter_grace=300, spawn_cycle=120) + heartbeat log + n=1 default. Fixed the visible reaper churn but pool's frame-loss persisted.
 > - **Step A unblocked (`3fd47ae`):** the second debug pass nailed the root cause — `Frame.sequence` looked at `payload["msg"]["seq"]` but Kalshi prod puts `seq` at the TOP level of payload alongside `type` and `sid`. With sequence=None, L2 dedupe silently dropped every tick. Fixed via dual-location lookup (prod top-level first, legacy msg fallback). Smoke 90s post-fix: **accepted=10,121 in 60s** (~169 fps), 4 Parquet partition files (0.52 MB) written to `data/orderbook/`. Pilot can now run productively.
+> - **Step B integration (`47c15b0`):** `consensus_external.py` + `external_sources=` kwarg on `generate_real_kalshi_windows`. Per-window external is the mean across all sources; `disagreement_bps` is populated on each `ExternalSnapshot`. 14 new tests; 953 total. Backward-compat: omitting `external_sources` rebuilds the v1 single-Binance path.
+> - **Sweep CLI Step B (`54a2fa7`):** `sweep_type1.py --coinbase-db PATH` plumbs consensus external through the sweep entry point. Verified end-to-end on v2 KXBTC15M data — 96 windows generated with both backward-compat (binance only) and consensus (binance + coinbase) modes.
+> - **6h pilot in flight:** launched at ~12:46 local. Heartbeat at ~9 min shows accepted=83,020, live_conns=1, 22 Parquet partitions, 3.26 MB. Pilot task is session-bound to the Claude shell — for a true overnight run, launch from a separate terminal.
 
-**Last touched:** 2026-05-18 (Day 6 — Step A frame-loss debugged and fixed, smoke producing data, 6h pilot unblocked)
-**Last commit:** `3fd47ae` — `fix(pool): Frame.sequence reads prod schema (seq at top level, not in msg)`
-**Branch state:** 58 commits ahead of `origin/main`
-**Tests:** 939 passing, ruff clean
+**Last touched:** 2026-05-18 (Day 6 — Step A pilot in flight, Step B integration shipped end-to-end through sweep CLI)
+**Last commit:** `54a2fa7` — `feat(scripts): sweep_type1 --coinbase-db enables consensus external`
+**Branch state:** 61 commits ahead of `origin/main`
+**Tests:** 953 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -38,6 +41,8 @@
 | `30c9c38` | Day 6 — **Coinbase loader fix**: real-world data gaps + resume boundaries. Backfill 8,717→18,318 candles (full May 2-15 range, 97.8% coverage). +2 tests. `data/coinbase.duckdb` is now production-ready for Step B integration. |
 | `5a39729` | Day 6 — **Step A v1.1**: reaper tuning (jitter_grace=300, spawn_cycle=120) + n=1 default + heartbeat log. Fixes reaper churn (connections now stable). |
 | `3fd47ae` | Day 6 — **Pool frame-loss root cause fixed**: `Frame.sequence` now reads top-level `seq` (Kalshi prod schema) with msg fallback. L2 dedupe was silently dropping every tick because sequence=None. 90s smoke post-fix: accepted=10,121 in 60s (~169 fps), 4 Parquet partitions written. Pilot is unblocked. |
+| `47c15b0` | Day 6 — **Step B integration**: `consensus_external.py` + `external_sources` kwarg on the kalshi_db loader. Per-window external is the mean across sources; `disagreement_bps` populated on each `ExternalSnapshot`. +14 tests. |
+| `54a2fa7` | Day 6 — **Sweep CLI Step B**: `--coinbase-db PATH` flag on `sweep_type1.py`. Verified end-to-end on v2 dataset (96 windows generated in both backward-compat and consensus modes). |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -117,20 +122,28 @@ Acceptance checks (see commit `2d1144f` message for the full spec):
 - Auto-restart on operator-laptop-sleep (use `caffeinate`/PowerShell `Power-cfg` if needed).
 - Cross-machine VPS deployment (memory: user is in Worcester, MA; prefers US-East VPS; not setting that up this sprint).
 
-### Step B — Multi-source consensus external — **DATA BANKED**
+### Step B — Multi-source consensus external — **SHIPPED end-to-end**
 
-Foundation shipped (`1be47e4` — Coinbase historical loader) + fixes for real-world gaps (`30c9c38`). The backfill ran 2026-05-18 and is now banked:
+All three layers landed in Day 6:
 
-- **`data/coinbase.duckdb`**: 18,318 BTC-USD 1m candles, 2026-05-02 00:00 → 2026-05-15 00:00 UTC, 97.8% coverage.
-- Day/coverage summary: every day ≥1,438 candles except May 8 (1,048 — the 6.5h Coinbase data gap from 01:17-07:47).
+- **Data:** `data/coinbase.duckdb` — 18,318 BTC-USD 1m candles, 2026-05-02 → 2026-05-15, 97.8% coverage. May 8 has a 391-min Coinbase gap; loader falls back to Binance-only for those windows automatically.
+- **Loader (`47c15b0`):** `consensus_external.py` ships `ExternalKlineSource` + `lookup_consensus_at(sources, target_ms)`. `generate_real_kalshi_windows(..., external_sources=[binance, coinbase])` accepts arbitrary source lists; `ExternalSnapshot.disagreement_bps` is populated per-window so strategies can skip wide-divergence cases. Backward-compatible: omitting `external_sources` rebuilds the v1 single-Binance source from `binance_conn`.
+- **Sweep CLI (`54a2fa7`):** `--coinbase-db PATH` flag on `sweep_type1.py`. Verified end-to-end on 1 day of v2 KXBTC15M data: 96 windows in both modes.
 
-Remaining work (next session, after Step A frame-loss is fixed):
+Remaining for next session:
 
-1. **Loader integration.** Extend `src/phantom/backtest/loaders/kalshi_db.py` to read external from a list of source DBs (currently hard-codes Binance). Existing `ConsensusExternalSource` from Sprint 2 already implements multi-source consensus — wire it through `generate_real_kalshi_windows` so the caller can pass `external_sources=[binance, coinbase]` or `external_sources=[binance, coinbase, kraken]` once we add more sources.
+1. **Re-sweep Type 1 + Type 2 on consensus-external data.** Both strategies were declared dead against Binance-only external. If Coinbase shifts the per-window external mid by ≥5c on a meaningful fraction of windows, the dead-call needs re-validating. Expected: Type 1 still dead (page-cap artifact was the real cause), Type 2 worth a re-test (11/24 UTC hours bleeding might shift with a less-noisy external).
 
-2. **Handle the May 8 gap.** With ~390 minutes of missing Coinbase data, any window straddling that period needs to either: (a) fall back to Binance-only, (b) skip the window, or (c) interpolate. The `ConsensusExternalSource` from Sprint 2 should already handle (a) gracefully — verify in the integration commit.
+   ```powershell
+   uv run python scripts/sweep_type1.py `
+       --kalshi-db data\kxbtc15m_v2.duckdb `
+       --db data\binance.duckdb `
+       --coinbase-db data\coinbase.duckdb `
+       --start 2026-05-02 --end 2026-05-15 `
+       --grid wide --worst-cohort-floor -5
+   ```
 
-3. **Re-sweep Type 1 + Type 2 on consensus-external data.** Both strategies were declared dead against Binance-only external. If Coinbase shifts the per-window external mid by ≥5c on a meaningful fraction of windows, the dead-call needs re-validating. Expected outcome is "still dead but slightly less so" — but the test costs an hour and is worth doing before fully writing off the directional thesis.
+2. **Eventually add more BRTI constituents** — Kraken + Bitstamp loaders to bring the consensus closer to actual BRTI. New REST clients; same `ExternalKlineSource` interface. Worth doing when the arb work needs every basis point of external accuracy.
 
 ### Step C — Whale tracking / copy trading / leaderboard scraping (backlog)
 
@@ -876,6 +889,9 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+54a2fa7  feat(scripts): sweep_type1 --coinbase-db enables consensus external
+47c15b0  feat(backtest): Step B integration - multi-source consensus external loader
+80db447  docs(handoff): Day 6 - Step A frame-loss fixed (3fd47ae); 6h pilot unblocked
 3fd47ae  fix(pool): Frame.sequence reads prod schema (seq at top level, not in msg)
 6e7e5d1  docs(handoff): Day 6 - Coinbase banked, Step A pilot blocked on pool frame-loss
 5a39729  fix(scripts): Step A v1.1 - reaper tuning + heartbeat + n=1 default
@@ -939,4 +955,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. **Day 6** banked the Coinbase data (`30c9c38` fix → 18,318 candles, May 2-15, ready for Step B consensus integration), shipped Step A v1.1 (`5a39729`) with the reaper-churn fix + heartbeat, then nailed the silent frame-loss root cause: `Frame.sequence` was reading `payload["msg"]["seq"]` but Kalshi prod returns `seq` at the top level. **Fix (`3fd47ae`)** + 90s prod smoke = accepted=10,121 in 60s, 4 Parquet partitions written. **Top priority next session is the 6h pilot** — capture the data, then consensus-external loader (Step B integration) on the banked Coinbase + new orderbook data, then arb-detection strategy. 939 tests all-green, ruff clean, 58 commits ahead of `origin/main`.
+That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. **Day 6 delivered the entire stack:** Coinbase backfill banked (`30c9c38`), Step A frame-loss debugged and fixed (`3fd47ae`), Step B integration shipped through loader (`47c15b0`) and sweep CLI (`54a2fa7`). The 6h Step A pilot is running as of session-end (heartbeat at ~9 min showed accepted=83,020 — on track for ~3 million ticks / ~130 MB by completion). **Next session priorities:** (1) verify pilot output banked cleanly, (2) consensus-external re-sweep on v2 data (Type 2 worth a retest with the less-biased external), (3) arb-detection strategy on the banked orderbook + consensus external. 953 tests all-green, ruff clean, 61 commits ahead of `origin/main`.
