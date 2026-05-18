@@ -1,18 +1,43 @@
-# Handoff — Sprint 4 CLOSED, Sprint 5 begins
+# Handoff — Sprint 5 in flight (Days 1-2 shipped)
 
-> **Sprint 4 retrospective is the authoritative close-out**: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md). It captures the universe-pivot decision, what shipped, metrics, day-by-day arc, acceptance grade, what went well / wrong, and the open items carrying into Sprint 5. This HANDOFF preserves the in-flight resume context that drove the sprint to close; the retro is the synthesis.
+> **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
+>
+> **Sprint 5 Days 1-2 chronology:** [`docs/JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md`](JOURNAL/2026-06-17-sprint-5-pagination-and-type2.md). Two engineering commits + one major finding.
+>
+> **Headline finding (Day 2):** Sprint 4's "first profitable real-Kalshi Type 1" result was a **page-cap data artifact, not strategy alpha**. With Sprint 5's paginated v2 dataset (7.2M trades, full-window coverage), Type 1 produces 0-3 entries with near-zero PnL. The Sprint 4 cohort gate caught a real 14:00 UTC signal; what it didn't catch is that the OTHER 23 hours of Type 1 entries were also data-conditioned. Better to learn this now than after a Sprint 6 live launch.
 
 **Last touched:** 2026-05-16 (Sprint 4 Days 1-2, 3, 4, 6, 6.5, 7a, 7b-executed, 7c, 7c-wired, 9, parser-fix all shipped; Sprint 1 backlog FULLY CLEARED; Day 8 complete in research form; KXBTC15M pivot **engineering surface shipped + 14-day production backfill complete** — 1.2M trades across 1,317 markets banked in `data/kxbtc15m.duckdb`)
-**Last commit:** `9a03137` — `feat(strategy): regime guard - forbidden_utc_hours skips known-bleed cohorts inline`
-**Branch state:** 41 commits ahead of `origin/main`
-**Tests:** 848 passing, ruff clean
-**Sprint 4 acceptance #2: ✅ fully passes (strict reading).** Step 5 v4 cleared OOS but failed cohort gate at 14:00 UTC. Step 6 (`9a03137`) shipped the inline regime guard. Verification sweep with `--forbidden-utc-hours 14`:
-  - Best config: `margin=0.001 spread<=5 entry<=70 target=90 slope=5.0 forbidden={14}`
-  - **TEST set: 8 trades / 37.5% win / +41.35c mean PnL / sharpe 2.34** (improved over Step 5's 9-trade +35.11c/2.09 baseline — guard removed real losers, not noise)
-  - OOS gate ✅ PASS (-252.7% degradation = improvement)
-  - Cohort gate ✅ PASS (worst cohort 01:00 UTC: 3 trades, -4.68c, 0.32c above the -5c floor)
+**Last commit:** `3c4333b` — `feat(strategy): Type2BtcMidWindow - mid-window directional entry with regime gate`
+**Branch state:** 46 commits ahead of `origin/main`
+**Tests:** 881 passing, ruff clean
 
-This is **the first Type 1 result in the project that passes both gates on real Kalshi data with positive OOS generalization.** Sprint 4 is functionally complete; Day 10 (notebook + retro + `sprint-4-complete` tag) is the close.
+## Sprint 5 state (Days 1-2 shipped, Day 3+ open)
+
+| Commit | What |
+|---|---|
+| `73d021c` | Pagination fix — `/markets/trades` + `/historical/trades` now cursor-page. Verified live: 978 → 7,620 trades on top market, 100% window coverage. |
+| `3c4333b` | Type 2 strategy + 25 tests + probe script. Probe on v2 data: **10 entries / 60% entry-tick win rate / median entry 40c**. |
+
+**v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
+
+## Sprint 4 acceptance #2 — addendum
+
+The strict-pass result recorded against `sprint-4-complete` (TEST 8 trades / +41.35c / sharpe 2.34 with regime guard `{14}`) was real for what it measured. **What it measured was data-conditioned by the 1000-trade page cap on the v1 backfill.** With the v2 paginated dataset, the same Type 1 config produces:
+
+- TRAIN: 3 trades / 66.7% / +16.92c
+- VAL: 1 trade / 0% / -43.71c
+- TEST: 0 trades / 0c
+
+The mechanism: v1 captured only the last ~3 min of each window, so Type 1's window-open limit interacted with terminal-flip prices (5c on NO markets, 95c on YES). The strategy was effectively betting on terminal mispricings, not on its stated directional thesis. With v2's full-window mid-prices visible at window-open, the strategy's confidence-vs-required-win-rate gate rejects almost every entry.
+
+**This is the discipline of real-data sprints working as designed** — find the weakness in backtest, not in production. Sprint 5's pagination fix made the weakness visible. The Sprint 4 result is preserved as the historical record; this addendum is the corrected interpretation.
+
+## What's next (Sprint 5 Day 3+)
+
+1. **Wire Type 2 into the sweep pipeline** — parallel `Type2SweepConfig` (or extend `SweepConfig` with a `strategy_kind` field) + CLI flag. Run full CV on v2 dataset to get backtest numbers (fills, exits, PnL).
+2. **Tune Type 2 parameters** as sweep dimensions: regime band, `entry_after_seconds`, `min_external_margin_pct`.
+3. Cross-universe T-prefix vs KXBTC15M v2 notebook (Sprint 4 retro #7, lower priority).
+4. Live wide-regime capture (Sprint 4 retro #4) — now partially obviated by the pagination fix; still useful for going-forward.
 **Step 4a backfill** completed cleanly 2026-05-16 — 165,073 trades / 180 markets / 24-min runtime.
 **Step 4c (14-day extended) backfill** completed cleanly 2026-05-16 — 1,061,925 trades / 1,137 new markets / ~2.7h runtime. Loader smoke test on the combined 14-day dataset yielded **1,218 backtest windows** (vs T-prefix's 9), 55/44 YES/NO split, all 900s spans.
 **Prod backfill completed:** task `bqdyf38td` finished cleanly 2026-05-15 23:50 UTC after 20.7h against prod. **6,594 trades across 880 tickers, 18 HTTP/2 reconnects all recovered, 0 errors.**
@@ -700,7 +725,7 @@ cd C:\Users\Tulu\projects\phantom-copy
 $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
 
 # 2. Tests + lint
-uv run pytest -q               # → 848 passed
+uv run pytest -q               # → 881 passed
 uv run ruff check src tests scripts  # → All checks passed!
 
 # 3. 8-scenario regression
@@ -730,6 +755,10 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+3c4333b  feat(strategy): Type2BtcMidWindow - mid-window directional entry with regime gate
+73d021c  feat(kalshi): paginate /markets/trades + /historical/trades - captures full window
+0600682  docs: Sprint 4 close - RETROS/sprint-4.md + sprint-4-complete close-out
+14d45d0  docs: Step 6 regime guard verification - Sprint 4 acceptance #2 strict PASS
 9a03137  feat(strategy): regime guard - forbidden_utc_hours skips known-bleed cohorts inline
 87383ea  docs: Step 5 KXBTC15M sweep - substantive acceptance, cohort gate caught 14:00 UTC
 7f4f537  feat(strategy): strike via view.strike_usd - unblocks KXBTC15M entries
@@ -776,4 +805,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 acceptance #2 is strictly satisfied.** The Day 8 arc: T-prefix surfaced the universe finding → KXBTC15M probes confirmed it → 4-commit engineering pivot (`d0d759e` + `12164a7` + `4130922` + `7f4f537`) shipped the data-flow → 14-day production backfill landed 1.2M trades across 1,317 markets → Step 5 sweep surfaced a 14:00 UTC bleed → Step 6 regime guard (`9a03137`) suppressed it inline → verification sweep: **TEST 8 trades / 37.5% win / +41.35c / sharpe 2.34, OOS ✅ PASS, cohort ✅ PASS.** First Type 1 result in the project that clears both gates on real Kalshi data. The work in front of you is Step 7: Day 10 notebook + retro + `sprint-4-complete` git tag. The infrastructure side of Sprint 4 is fully proven (40+ hours of clean prod execution across 4a+4c, 848 tests all-green, all-green ruff). After tagging, Sprint 5 begins.
+That's it. The next session has everything it needs. **Sprint 4 closed (tag `sprint-4-complete` on `0600682`).** Sprint 5 Days 1-2 advanced the project substantially: the pagination fix (`73d021c`) closed Sprint 4 retro #3 and unlocked the v2 dataset (7.2M trades, 5.89× v1 at the same time range); the Step 5 v2 sweep exposed that Type 1's Sprint 4 +41.35c result was a page-cap data artifact (Type 1 produces 0-3 entries with ~0c PnL on full-window data); Type 2 (`3c4333b`) ships the regime-aware mid-window strategy with 60% entry-tick win rate across 10 probe entries on v2. The work in front of you is wiring Type 2 into the sweep pipeline for real backtest metrics (fills + exits + PnL). 881 tests all-green, ruff clean, 46 commits ahead of `origin/main`.
