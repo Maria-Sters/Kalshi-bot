@@ -190,13 +190,22 @@ def _hybrid_windows(args: argparse.Namespace) -> tuple:
 
 
 def _real_kalshi_windows(args: argparse.Namespace) -> tuple:
-    """Build real-Kalshi windows from the KXBTC backfill + Binance cache.
+    """Build real-Kalshi windows from the KXBTC backfill + external cache(s).
 
-    Reads both DBs read-only so the script can run alongside an in-flight
+    Reads all DBs read-only so the script can run alongside an in-flight
     backfill writer without conflicting on the DuckDB exclusive lock.
     The series (KXBTC 1h vs KXBTC15M) is auto-detected from the markets
     table per the loader's `_window_seconds_for_series` logic.
+
+    External source resolution (Sprint 5 Step B):
+      - Binance is always included (path: --db, default data/binance.duckdb).
+      - Coinbase is added when --coinbase-db is set (path optional, defaults
+        to data/coinbase.duckdb when the flag is passed without a value).
+        With both sources, per-window external is the mean of the two and
+        `disagreement_bps` records cross-source spread.
     """
+    from phantom.backtest.loaders.consensus_external import ExternalKlineSource
+
     kalshi_path = Path(args.kalshi_db)
     binance_path = Path(args.db)
     if not kalshi_path.is_file():
@@ -207,6 +216,13 @@ def _real_kalshi_windows(args: argparse.Namespace) -> tuple:
         print(f"ERROR: Binance cache not found at {binance_path}. "
               f"Run scripts/backfill_binance.py first.", file=sys.stderr)
         raise SystemExit(2)
+    coinbase_path: Path | None = None
+    if args.coinbase_db is not None:
+        coinbase_path = Path(args.coinbase_db)
+        if not coinbase_path.is_file():
+            print(f"ERROR: Coinbase cache not found at {coinbase_path}. "
+                  f"Run scripts/backfill_coinbase.py first.", file=sys.stderr)
+            raise SystemExit(2)
     start_ms = int(datetime.fromisoformat(args.start)
                    .replace(tzinfo=UTC).timestamp() * 1000)
     end_ms = int(datetime.fromisoformat(args.end)
@@ -217,16 +233,39 @@ def _real_kalshi_windows(args: argparse.Namespace) -> tuple:
         raise SystemExit(2)
     kalshi_conn = duckdb.connect(str(kalshi_path), read_only=True)
     binance_conn = duckdb.connect(str(binance_path), read_only=True)
+    coinbase_conn = (
+        duckdb.connect(str(coinbase_path), read_only=True)
+        if coinbase_path is not None else None
+    )
     try:
+        external_sources = [
+            ExternalKlineSource(
+                conn=binance_conn, symbol="BTCUSDT", name="binance",
+            ),
+        ]
+        if coinbase_conn is not None:
+            external_sources.append(
+                ExternalKlineSource(
+                    conn=coinbase_conn, symbol="BTC-USD", name="coinbase",
+                )
+            )
+            print("  external sources: binance + coinbase "
+                  "(consensus mean, disagreement_bps recorded per window)")
+        else:
+            print("  external sources: binance only "
+                  "(pass --coinbase-db to enable consensus external)")
         ds = generate_real_kalshi_windows(
             kalshi_conn, binance_conn, start_ms, end_ms,
             config=RealKalshiConfig(
                 min_trades_per_window=args.min_trades_per_window,
             ),
+            external_sources=external_sources,
         )
     finally:
         kalshi_conn.close()
         binance_conn.close()
+        if coinbase_conn is not None:
+            coinbase_conn.close()
     return ds.windows
 
 
@@ -263,6 +302,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-trades-per-window", type=int, default=3,
                    help="Minimum Kalshi trades per window for inclusion in the "
                         "real-Kalshi loader (default 3; only used with --kalshi-db)")
+    p.add_argument("--coinbase-db", default=None,
+                   help="Path to Coinbase cache DuckDB (e.g. data/coinbase.duckdb). "
+                        "When set alongside --kalshi-db, the external BTC reference "
+                        "is the mean of Binance + Coinbase prices at window open/close. "
+                        "Kalshi settles on CF Benchmarks BRTI (Coinbase IS a constituent, "
+                        "Binance is NOT) — a Binance-only external is structurally "
+                        "biased away from settlement. Sprint 5 Step B. Each window's "
+                        "external_at_open.disagreement_bps records cross-source spread "
+                        "so strategies can choose to skip wide-divergence windows.")
     # Strategy selection (Sprint 5)
     p.add_argument("--strategy", default="type1", choices=["type1", "type2"],
                    help="Which strategy class to evaluate (default: type1 — "
