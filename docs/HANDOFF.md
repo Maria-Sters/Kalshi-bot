@@ -26,10 +26,10 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-18 (Day 7 — B-prefix probe complete: 196 active bins, structural arb closed by makers, alpha-source pivot needed)
-**Last commit:** `e21f272` — `feat(scripts): KXBTC B-prefix cross-bin arb probe - structural insight, no instant arb`
-**Branch state:** 66 commits ahead of `origin/main`
-**Tests:** 990 passing, ruff clean
+**Last touched:** 2026-05-18 (Day 7 — Tasks 2 + 1 + 3 all shipped: BRTI access, B-prefix backfill, alpha-source infra. Live probe shows large apparent edges; backtest pending B-prefix data backfill.)
+**Last commit:** `bf1fc51` — `feat(strategy): alpha-source experiment infrastructure + live probe`
+**Branch state:** 70 commits ahead of `origin/main`
+**Tests:** 1043 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -52,6 +52,9 @@
 | `54a2fa7` | Day 6 — **Sweep CLI Step B**: `--coinbase-db PATH` flag on `sweep_type1.py`. Verified end-to-end on v2 dataset (96 windows generated in both backward-compat and consensus modes). |
 | `2e0e27d` | Day 6 — **Orderbook reconstructor + arb probe v2**: replays delta stream into book state (`yes_bid`/`no_bid`/`crossed_arb_cents`). Probe on 1.82M pilot ticks shows **16 crossed events in 1.16M = 0.0014%, max 2c**. **Passive arb is dead on KXBTC15M** — third dead-strategy of Sprint 5. +37 tests. |
 | `e21f272` | Day 7 — **B-prefix universe probe**: 196 active bins (vs 4 T-prefix), `strike_type="between"` schema, $250 bin width. Cross-bin arb test on 118 bins: sum(yes_bid)=$0.89 / sum(yes_ask)=$3.73 → no instant arb. Near-spot bins have 1-3c spreads. B-prefix has structure but needs an **alpha source** for edge — pivots Sprint 5 endgame to the (c) layer (BRTI publication windows + external lead/lag). |
+| `35cb53e` | Day 7 **Task 2** — **CF Benchmarks BRTI WS client**: live 1Hz BRTI tick stream accessible via embedded public Basic-auth credentials (`wss://www.cfbenchmarks.com/ws/v4`). `BRTIClient` + `probe_brti.py` + 12 tests. Historical BRTI still paid-only; Coinbase remains the backtest proxy. |
+| `dabc5a6` | Day 7 **Task 1** — **B-prefix backfill support**: `KalshiBtcMarket.cap_strike_usd`, `_RANGE_RE` regex, `from_market_record` B-prefix branch, `markets` table schema migration. Backfill no longer filters B-prefix at enumeration. +14 tests, full backward-compat with pre-Day-7 DBs via `ALTER TABLE IF NOT EXISTS`. |
+| `bf1fc51` | Day 7 **Task 3** — **Alpha-source infra + live probe**: `bin_probability` module (log-normal range-bin prob, threshold prob, edge_cents), `realized_vol` module (annualized sample stdev), `probe_alpha_source.py`. Live run on event 26MAY1821 surfaced apparent edges: **B77150 (−21c), B77350 (+11c), B77250 (+3c)**. Edges UNVALIDATED — backtest pending B-prefix data backfill. +27 tests. |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -101,19 +104,46 @@ Day 7 probe (`e21f272`) ran against live prod and answered the open questions. S
 
 **Strategic conclusion:** B-prefix has all the *structural* pieces but no free arb. Edge requires an **alpha source** — predicting BTC's close better than the orderbook implies. This is the (c) asymmetric-info layer; (b) is the universe pivot that's now confirmed.
 
-### Three concrete next-session tasks (in order)
+### Day 7 Tasks 1, 2, 3 — all shipped this session
 
-1. **Generalize the backfill for B-prefix.**
-   - `scripts/backfill_kxbtc.py` currently REJECTS B-prefix at enumeration via `parse_btc_threshold` returning `None`. Need to either: (a) add `parse_btc_range(ticker, market_record)` for `strike_type=="between"`, or (b) extend `KalshiBtcMarket.from_market_record` to accept both `floor_strike` AND `cap_strike` and store them.
-   - The pagination machinery + cursor handling + HTTP/2 reconnect all work as-is. Only enumeration + market-table writes need the new schema.
-   - Run a 1-day scoped backfill of B-prefix trades (~30 bins × 24 hours × 14 days = ~10k tickers in 14 days; estimate ~1-2h runtime). Smoke-test the resulting DuckDB shape.
+| Task | Deliverable | Commit |
+|---|---|---|
+| 2 (BRTI access) | `BRTIClient` + `probe_brti.py` + 12 tests. Live 1Hz tick stream working via Basic-auth on `wss://www.cfbenchmarks.com/ws/v4`. | `35cb53e` |
+| 1 (B-prefix backfill) | `KalshiBtcMarket.cap_strike_usd`, range-aware `from_market_record`, `markets` table schema migration with `ALTER TABLE IF NOT EXISTS`. +14 tests. | `dabc5a6` |
+| 3 (alpha-source infra) | `bin_probability` + `realized_vol` math + `probe_alpha_source.py`. +27 tests. Live probe surfaced apparent edges. | `bf1fc51` |
 
-2. **Backfill BRTI tick data alongside B-prefix.** CF Benchmarks publishes the BRTI 1-min index at a known cadence. The settlement value for each market is the simple average of the 60s of BRTI before close. If we can pull BRTI tick history from CF Benchmarks' public API, we get ground-truth settlement values + can study BRTI's lag-vs-Binance/Coinbase during high-vol minutes. Worth probing CF Benchmarks' rate-limited public endpoints first.
+### Three concrete next-session tasks (validation phase)
 
-3. **Design the alpha-source experiment** (offline, no live trading):
-   - For each settled B-prefix bin, compute `implied_prob = P(BTC closes in [floor, cap] | BTC at minute T, vol assumption)`. The Sprint 3 hybrid loader already has Black-Scholes-style implied-vol primitives; refit those for short-horizon (~10-15 min) BTC.
-   - At minute T (e.g., 10 minutes before close), pull the bin's orderbook mid and compare to `implied_prob`. If `implied_prob > orderbook_mid + 2c` on a meaningful fraction of bins, that's the edge.
-   - Test on backfilled B-prefix data once it's banked. If the offline numbers look real (Sharpe > 1, edge > 1c/trade after fees), promote to a strategy with the kalshi_db loader.
+1. **Operator: run the B-prefix backfill.** Task 1 enabled it; the actual backfill is operator-driven.
+   ```powershell
+   # Suggested 7-day scope (~50k-100k markets, ~3-6h runtime).
+   $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
+   $env:PYTHONUTF8 = "1"
+   $end = [DateTime]::UtcNow.ToString("yyyy-MM-dd")
+   $start = [DateTime]::UtcNow.AddDays(-7).ToString("yyyy-MM-dd")
+   uv run python scripts/backfill_kxbtc.py `
+       --series KXBTC --start $start --end $end `
+       --db data\kxbtc_bprefix.duckdb `
+       > data\kxbtc_bprefix_$(Get-Date -Format 'yyyyMMdd_HHmmss').log 2>&1
+   ```
+   Verify resulting DB has `cap_strike_usd` populated for the B-prefix rows and `None` for T-prefix rows.
+
+2. **Build the offline alpha-source backtest runner.** Two pieces:
+   - **Extend `kalshi_db` loader** to use the range predicate when `cap_strike_usd IS NOT NULL` in the markets table (Kalshi convention: `floor <= final < cap`). Without this, B-prefix windows resolve incorrectly. ~20-line patch + integration tests.
+   - **`scripts/experiment_alpha_source.py`** that, for each settled B-prefix bin:
+     - Computes spot + realized vol at time T (e.g., open + 5 min) from banked Binance + Coinbase data
+     - Computes `implied_prob` per `bin_probability.bin_implied_probability`
+     - Reads the bin's trade-mid at time T from the banked Kalshi trades
+     - Reports per-bin (predicted edge, actual outcome) tuples + aggregate stats: Sharpe of "bet bins with |edge| >= K" over a parameter sweep on K, ROC AUC of edge sign vs outcome.
+   - Decide threshold based on results. The live probe's −21c and +11c edges are the open question: are they real or a model artifact?
+
+3. **Capture BRTI live alongside the next Step A pilot.** Mirror `capture_orderbook.py` for BRTI ticks — a small `scripts/capture_brti.py` that uses `BRTIClient` and writes per-day Parquet. Runs in parallel with orderbook capture so each market has both its book and the BRTI ground-truth banked. Operator-driven; no Claude-session work needed.
+
+### Optional follow-up infra
+
+- **Range-aware `kalshi_db` loader.** Currently treats B-prefix bins as single-threshold (uses `floor` as `strike_usd`, predicate is `final > strike`). For backtest accuracy on banked B-prefix data, needs the range path. Already flagged in `dabc5a6`'s commit message.
+- **Consensus external in `probe_alpha_source.py`.** Currently uses Binance alone for spot + vol. Wire `lookup_consensus_at` to use Binance + Coinbase mean as in the backtest loader.
+- **Fee + spread modeling.** The alpha-source edge_cents is raw; net edge after Kalshi's taker fee (~7c per dollar of position on Kalshi, depending on entry price) is lower. The fee_model from Sprint 2 (`phantom.backtest.fees`) can be layered in the backtest runner.
 
 ### Secondary: asymmetric-info layer
 
@@ -965,6 +995,10 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+bf1fc51  feat(strategy): alpha-source experiment infrastructure + live probe
+dabc5a6  feat(backfill): enable B-prefix range bins (strike_type="between")
+35cb53e  feat(sources): CF Benchmarks BRTI WS client - (c) alpha-source unlocked
+d738406  docs(handoff): Day 7 B-prefix probe done - structure clear, alpha-source pivot
 e21f272  feat(scripts): KXBTC B-prefix cross-bin arb probe - structural insight, no instant arb
 0425651  docs(handoff): arb dead - pivot to (b) different universe + (c) asymmetric info
 2e0e27d  feat(backtest): orderbook reconstructor + arb probe v2 - KXBTC15M is too tight for arb
@@ -1036,4 +1070,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses, Days 4-5 banked consensus-external infra, **Day 6 banked 1.82M orderbook ticks and proved passive arb on KXBTC15M is dead** (16 crossed-book events in 1.16M = 0.0014%, max 2c), **Day 7 characterized the B-prefix universe** as the structural pivot: 196 active bins per snapshot, $250 bin width, `strike_type="between"` schema, sum(yes_bid)=$0.89 / sum(yes_ask)=$3.73 across 118 bins (no instant cross-bin arb — makers close the gap), near-spot bins with clean 1-3c spreads. **The verdict:** B-prefix has the structural pieces but no free arb; edge requires an **alpha source**, which is exactly the (c) asymmetric-info layer the user already chose to pursue. Three concrete next-session tasks in order: (1) generalize `backfill_kxbtc.py` to handle B-prefix `strike_type="between"`, (2) probe CF Benchmarks BRTI tick history for settlement-ground-truth + lead/lag analysis, (3) design the alpha-source experiment offline on backfilled data. 990 tests all-green, ruff clean, 66 commits ahead of `origin/main`.
+That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses; Days 4-5 banked consensus-external infra; Day 6 banked 1.82M orderbook ticks + proved KXBTC15M arb is dead; **Day 7 characterized the B-prefix universe and shipped all three planned tasks**: BRTI WS access (`35cb53e`), B-prefix backfill support (`dabc5a6`), and the alpha-source math + live probe (`bf1fc51`). **The live probe surfaced apparent multi-cent edges on near-spot B-prefix bins** (B77150 at −21c, B77350 at +11c) but these are UNVALIDATED — they could be real or a log-normal-with-constant-vol model artifact. Next-session work is validation: (1) operator runs the B-prefix backfill (Task 1 enabled it; just operator-driven), (2) build the offline backtest runner + range-aware `kalshi_db` loader extension to test whether the live edges materialize against actual settlements, (3) optionally start capturing BRTI live alongside the next orderbook pilot for going-forward ground truth. 1043 tests all-green, ruff clean, 70 commits ahead of `origin/main`.
