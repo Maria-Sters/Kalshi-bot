@@ -62,6 +62,13 @@ class BacktestWindow:
     Loaders that have the strike available should populate this field;
     when None, strategies fall back to ticker-string parsing for
     backward compatibility with the T-prefix path.
+
+    `cap_strike_usd` (Sprint 5 Day 8) marks B-prefix range bins: when
+    set, `strike_usd` is the bin floor (inclusive) and `cap_strike_usd`
+    is the bin cap (exclusive). The loader computes `resolution` using
+    the range predicate `floor <= S_T < cap`. When None, the market is
+    a single-threshold T-prefix / KXBTC15M style and resolution is
+    `final_btc > strike_usd`.
     """
     market_ticker: str
     window_open_at: float
@@ -70,6 +77,7 @@ class BacktestWindow:
     external_at_open: ExternalSnapshot
     resolution: Literal["yes", "no", "unresolved"]
     strike_usd: float | None = None
+    cap_strike_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +141,7 @@ def _view(
         external=window.external_at_open,
         position=position,
         strike_usd=window.strike_usd,
+        cap_strike_usd=window.cap_strike_usd,
     )
 
 

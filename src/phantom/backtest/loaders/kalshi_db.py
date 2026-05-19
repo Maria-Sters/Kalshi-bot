@@ -14,6 +14,14 @@ Series support:
   - **KXBTC15M** (15-min): strike and close-time MUST come from the
     `markets` table — the ticker doesn't encode them. The per-market
     window is auto-set to 900s regardless of `config.window_seconds`.
+  - **KXBTC B-prefix range bins** (Sprint 5 Day 8): a B-prefix market
+    has both `strike_usd` (floor) and `cap_strike_usd` (cap) in the
+    markets table. Resolution uses the range predicate
+    `floor <= S_T < cap` (floor-inclusive, cap-exclusive). The
+    window length matches the T-prefix default (1 hour). B-prefix
+    markets WITHOUT a markets-table row are skipped — the ticker
+    encodes only the bin-floor numeric, not the cap, so the loader
+    can't reconstruct the predicate from the ticker alone.
 
 Caveat: the trades table records executed prices only, not orderbook
 bid/ask. This loader reconstructs `yes_bid_cents` / `yes_ask_cents` by
@@ -67,7 +75,13 @@ class RealKalshiConfig:
 
 @dataclass(frozen=True, slots=True)
 class RealKalshiWindowMeta:
-    """Per-window ground truth from the generator (for diagnostics)."""
+    """Per-window ground truth from the generator (for diagnostics).
+
+    `cap_strike_usd` (Sprint 5 Day 8) is populated for B-prefix range
+    bins; resolution then uses the `threshold_usd <= S_T < cap_strike_usd`
+    predicate. For T-prefix / KXBTC15M markets it stays None and the
+    legacy `S_T > threshold_usd` predicate applies.
+    """
     window_index: int
     market_ticker: str
     window_open_ms: int
@@ -77,6 +91,7 @@ class RealKalshiWindowMeta:
     initial_btc: float
     final_btc: float
     resolution: Literal["yes", "no"]
+    cap_strike_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,14 +155,42 @@ def _window_seconds_for_series(series: str, default: int) -> int:
 
 def _load_markets_index(
     conn: duckdb.DuckDBPyConnection,
-) -> dict[str, tuple[str, float, int]]:
-    """Read the entire `markets` table into a `ticker -> (series, strike, close_ms)` dict.
+) -> dict[str, tuple[str, float, int, float | None]]:
+    """Read the entire `markets` table into a `ticker -> (series, strike, close_ms, cap)` dict.
 
-    Returns an empty dict if the table doesn't exist — e.g., a DuckDB
-    created by an older backfill before Sprint 4 Day 8's schema add.
-    The loader's fallback path then handles T-prefix tickers via the
-    legacy `parse_btc_threshold` + `datehour_to_close_ms` route.
+    The fourth tuple element is `cap_strike_usd`: None for T-prefix /
+    KXBTC15M markets, a positive float for B-prefix range bins (in
+    which case `strike` is the bin floor and `cap` is the cap).
+
+    Schema fallback ladder:
+      1. `markets` with `cap_strike_usd` column (Sprint 5 Day 7+): full
+         four-tuple.
+      2. `markets` without `cap_strike_usd` (Sprint 4 Day 8 schema):
+         every row gets `cap=None`.
+      3. No `markets` table (oldest DBs): return {}. The main loop's
+         fallback then parses T-prefix tickers via `parse_btc_threshold`.
     """
+    # 1. Try the new schema (with cap_strike_usd column).
+    try:
+        rows = conn.execute(
+            "SELECT ticker, series, strike_usd, close_time_ms, cap_strike_usd "
+            "FROM markets",
+        ).fetchall()
+        return {
+            str(r[0]): (
+                str(r[1]), float(r[2]), int(r[3]),
+                float(r[4]) if r[4] is not None else None,
+            )
+            for r in rows
+        }
+    except duckdb.CatalogException:
+        # No markets table at all.
+        return {}
+    except duckdb.BinderException:
+        # markets table exists but lacks cap_strike_usd column (old schema).
+        pass
+
+    # 2. Old schema: read without cap_strike_usd, every row gets cap=None.
     try:
         rows = conn.execute(
             "SELECT ticker, series, strike_usd, close_time_ms FROM markets",
@@ -155,7 +198,7 @@ def _load_markets_index(
     except duckdb.CatalogException:
         return {}
     return {
-        str(r[0]): (str(r[1]), float(r[2]), int(r[3]))
+        str(r[0]): (str(r[1]), float(r[2]), int(r[3]), None)
         for r in rows
     }
 
@@ -266,11 +309,19 @@ def generate_real_kalshi_windows(
 
     for (ticker,) in ticker_rows:
         info = markets_index.get(ticker)
+        cap_strike_usd: float | None
         if info is not None:
-            series, strike_usd, close_ms = info
+            series, strike_usd, close_ms, cap_strike_usd = info
+            # Defensive: cap must be a positive number strictly above the
+            # floor for the range predicate to make sense. If a row was
+            # corrupted (cap <= floor or cap <= 0), treat it as a non-range
+            # market — fall back to threshold resolution.
+            if cap_strike_usd is not None and cap_strike_usd <= strike_usd:
+                cap_strike_usd = None
         else:
             # Fallback: parse the ticker string (T-prefix only; KXBTC15M
-            # cannot be reconstructed from ticker alone).
+            # and B-prefix range bins cannot be reconstructed from ticker
+            # alone — they require a markets-table row).
             parsed = parse_btc_threshold(ticker)
             if parsed is None:
                 continue
@@ -280,6 +331,7 @@ def generate_real_kalshi_windows(
             series = "KXBTC"
             strike_usd = parsed.threshold_usd
             close_ms = close_ms_synth
+            cap_strike_usd = None
 
         if not (start_ms <= close_ms <= end_ms):
             continue
@@ -324,9 +376,20 @@ def generate_real_kalshi_windows(
 
         initial_btc = initial_lookup.price
         final_btc = final_lookup.price
-        resolution: Literal["yes", "no"] = (
-            "yes" if final_btc > strike_usd else "no"
-        )
+        # Resolution forks on market shape:
+        #   - Range bin (cap_strike_usd present): YES iff
+        #     floor <= S_T < cap (floor-inclusive, cap-exclusive — matches
+        #     Kalshi's range-bin predicate and bin_probability.py).
+        #   - Single threshold (cap None): YES iff S_T > strike (legacy
+        #     T-prefix / KXBTC15M behavior; intentionally unchanged in
+        #     this commit even though Kalshi's actual predicate is `>=`).
+        resolution: Literal["yes", "no"]
+        if cap_strike_usd is not None:
+            resolution = (
+                "yes" if strike_usd <= final_btc < cap_strike_usd else "no"
+            )
+        else:
+            resolution = "yes" if final_btc > strike_usd else "no"
 
         external = ExternalSnapshot(
             price=initial_btc,
@@ -344,6 +407,7 @@ def generate_real_kalshi_windows(
             external_at_open=external,
             resolution=resolution,
             strike_usd=strike_usd,
+            cap_strike_usd=cap_strike_usd,
         ))
         metas.append(RealKalshiWindowMeta(
             window_index=len(windows) - 1,
@@ -355,6 +419,7 @@ def generate_real_kalshi_windows(
             initial_btc=initial_btc,
             final_btc=final_btc,
             resolution=resolution,
+            cap_strike_usd=cap_strike_usd,
         ))
 
     return RealKalshiDataset(

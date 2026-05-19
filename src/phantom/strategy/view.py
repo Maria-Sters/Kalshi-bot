@@ -73,6 +73,13 @@ class MarketView:
     to whatever ticker-parsing mechanism they have — KXBTC T-prefix can
     self-recover via `parse_btc_threshold(market_ticker)`; KXBTC15M
     cannot and depends on this field being populated.
+
+    `cap_strike_usd` (Sprint 5 Day 8) marks B-prefix range bins: when
+    present, the market resolves YES iff `strike_usd <= S_T < cap_strike_usd`
+    (floor-inclusive, cap-exclusive — Kalshi's range-bin predicate).
+    When None, the market is a single-threshold T-prefix / KXBTC15M
+    style market and the strategy should treat `strike_usd` as a
+    one-sided threshold.
     """
     market_ticker: str
     yes_bid_cents: int | None
@@ -84,6 +91,7 @@ class MarketView:
     external: ExternalSnapshot
     position: PositionView | None       # None if no open position
     strike_usd: float | None = None
+    cap_strike_usd: float | None = None
 
     @property
     def mid_cents(self) -> int | None:

@@ -114,7 +114,32 @@ def _open_kalshi_trades_db() -> duckdb.DuckDBPyConnection:
 
 
 def _open_kalshi_db_with_markets() -> duckdb.DuckDBPyConnection:
-    """Like `_open_kalshi_trades_db` but also creates the Day 8 markets table."""
+    """Like `_open_kalshi_trades_db` but also creates the markets table.
+
+    Schema matches the current Sprint 5 Day 7 backfill: the `cap_strike_usd`
+    column is included so B-prefix range bins can be inserted alongside
+    T-prefix / KXBTC15M rows.
+    """
+    conn = _open_kalshi_trades_db()
+    conn.execute("""
+        CREATE TABLE markets (
+            ticker TEXT PRIMARY KEY,
+            series TEXT NOT NULL,
+            strike_usd DOUBLE NOT NULL,
+            close_time_ms BIGINT NOT NULL,
+            cap_strike_usd DOUBLE
+        )
+    """)
+    return conn
+
+
+def _open_kalshi_db_with_legacy_markets() -> duckdb.DuckDBPyConnection:
+    """Pre-Sprint-5-Day-7 markets schema (no `cap_strike_usd` column).
+
+    Used to exercise the loader's backward-compat path: old DBs that
+    were created before the range-bin schema migration must still load
+    cleanly with all rows having cap=None.
+    """
     conn = _open_kalshi_trades_db()
     conn.execute("""
         CREATE TABLE markets (
@@ -131,7 +156,22 @@ def _insert_market(
     conn: duckdb.DuckDBPyConnection,
     *,
     ticker: str, series: str, strike_usd: float, close_time_ms: int,
+    cap_strike_usd: float | None = None,
 ) -> None:
+    """Insert a markets row. Default `cap_strike_usd=None` is the
+    T-prefix / KXBTC15M case; pass a positive float for B-prefix bins."""
+    conn.execute(
+        "INSERT INTO markets VALUES (?, ?, ?, ?, ?)",
+        [ticker, series, strike_usd, close_time_ms, cap_strike_usd],
+    )
+
+
+def _insert_legacy_market(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    ticker: str, series: str, strike_usd: float, close_time_ms: int,
+) -> None:
+    """Insert into a 4-column markets table (no cap_strike_usd column)."""
     conn.execute(
         "INSERT INTO markets VALUES (?, ?, ?, ?)",
         [ticker, series, strike_usd, close_time_ms],
@@ -517,8 +557,47 @@ def test_load_markets_index_round_trips_records() -> None:
         close_time_ms=1778934600000,
     )
     idx = _load_markets_index(conn)
+    # Tuple shape: (series, strike_usd, close_ms, cap_strike_usd).
+    # KXBTC15M is a threshold market → cap is None.
     assert idx == {
-        "KXBTC15M-26MAY160830-30": ("KXBTC15M", 78039.08, 1778934600000),
+        "KXBTC15M-26MAY160830-30": ("KXBTC15M", 78039.08, 1778934600000, None),
+    }
+
+
+def test_load_markets_index_reads_cap_strike_for_range_bin() -> None:
+    """B-prefix range bin: cap_strike_usd round-trips as the fourth tuple element."""
+    from phantom.backtest.loaders.kalshi_db import _load_markets_index
+    conn = _open_kalshi_db_with_markets()
+    _insert_market(
+        conn,
+        ticker="KXBTC-26MAY1821-B77150",
+        series="KXBTC",
+        strike_usd=77_100.0,
+        close_time_ms=1779_141_600_000,
+        cap_strike_usd=77_200.0,
+    )
+    idx = _load_markets_index(conn)
+    assert idx == {
+        "KXBTC-26MAY1821-B77150": ("KXBTC", 77_100.0, 1779_141_600_000, 77_200.0),
+    }
+
+
+def test_load_markets_index_legacy_schema_returns_cap_none() -> None:
+    """Backward compat: a markets table predating the cap_strike_usd column
+    must still load — every row gets cap=None and the threshold path runs
+    unchanged."""
+    from phantom.backtest.loaders.kalshi_db import _load_markets_index
+    conn = _open_kalshi_db_with_legacy_markets()
+    _insert_legacy_market(
+        conn,
+        ticker="KXBTC-26MAY1417-T90000.00",
+        series="KXBTC",
+        strike_usd=90_000.0,
+        close_time_ms=1778_792_400_000,
+    )
+    idx = _load_markets_index(conn)
+    assert idx == {
+        "KXBTC-26MAY1417-T90000.00": ("KXBTC", 90_000.0, 1778_792_400_000, None),
     }
 
 
@@ -892,3 +971,306 @@ def test_external_sources_one_present_one_missing_still_resolves() -> None:
     # Only Binance contributed → price = Binance's, disagreement 0.
     assert w.external_at_open.price == 92_345.0
     assert w.external_at_open.disagreement_bps == 0
+
+
+# -----------------------------------------------------------------------------
+# Sprint 5 Day 8: B-prefix range-bin resolution
+# -----------------------------------------------------------------------------
+
+
+def _seed_b_prefix_market(
+    kalshi: duckdb.DuckDBPyConnection,
+    binance: duckdb.DuckDBPyConnection,
+    *,
+    ticker: str = "KXBTC-26MAY1417-B77150",
+    floor_usd: float = 77_100.0,
+    cap_usd: float = 77_200.0,
+    close_ms: int | None = None,
+    binance_prices: list[float] | None = None,
+) -> int:
+    """Insert one B-prefix range bin with five trades and Binance coverage.
+
+    Returns the close_ms so callers can date the date-range queries.
+    """
+    if close_ms is None:
+        close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    _insert_market(
+        kalshi,
+        ticker=ticker, series="KXBTC",
+        strike_usd=floor_usd, close_time_ms=close_ms,
+        cap_strike_usd=cap_usd,
+    )
+    for i, price in enumerate([45, 50, 55, 60, 65]):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=price,
+        )
+    if binance_prices is None:
+        # Default: BTC ends at 77150 (inside the bin).
+        binance_prices = [77_150.0] * 90
+    _seed_binance(
+        binance, open_ms - 5 * 60_000,
+        bar_count=len(binance_prices), prices=binance_prices,
+    )
+    return close_ms
+
+
+def test_b_prefix_market_resolves_yes_when_btc_inside_bin() -> None:
+    """Happy path: BTC ends inside the bin → YES, cap_strike_usd flows through."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    close_ms = _seed_b_prefix_market(kalshi, binance)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    assert w.market_ticker == "KXBTC-26MAY1417-B77150"
+    assert w.strike_usd == 77_100.0
+    assert w.cap_strike_usd == 77_200.0
+    assert w.resolution == "yes"
+    # Meta is consistent with the window.
+    assert ds.metas[0].cap_strike_usd == 77_200.0
+    assert ds.metas[0].threshold_usd == 77_100.0
+    # close_ms sanity (silence unused-var lint).
+    assert close_ms > 0
+
+
+def test_b_prefix_market_resolves_no_when_btc_below_floor() -> None:
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    _seed_b_prefix_market(
+        kalshi, binance,
+        binance_prices=[77_050.0] * 90,  # final = 77050 < floor 77100
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows[0].resolution == "no"
+
+
+def test_b_prefix_market_resolves_no_when_btc_at_or_above_cap() -> None:
+    """Cap is exclusive: BTC at exactly the cap boundary is NO."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    _seed_b_prefix_market(
+        kalshi, binance,
+        binance_prices=[77_200.0] * 90,  # final = 77200 = cap → NO
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows[0].resolution == "no"
+
+
+def test_b_prefix_market_resolves_yes_at_floor_boundary() -> None:
+    """Floor is inclusive: BTC at exactly the floor boundary is YES."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    _seed_b_prefix_market(
+        kalshi, binance,
+        binance_prices=[77_100.0] * 90,  # final = 77100 = floor → YES
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows[0].resolution == "yes"
+
+
+def test_b_prefix_market_skipped_when_not_in_markets_table() -> None:
+    """B-prefix ticker without a markets row CANNOT be reconstructed from
+    the ticker alone — the loader silently skips it (same as KXBTC15M)."""
+    kalshi = _open_kalshi_trades_db()  # NO markets table at all
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(binance, open_ms - 5 * 60_000, 90)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert ds.windows == ()
+
+
+def test_b_prefix_market_strike_view_exposes_cap() -> None:
+    """The strategy's MarketView must see both floor and cap so a
+    range-aware strategy can compute implied probability."""
+    from phantom.backtest.harness import _view
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    _seed_b_prefix_market(kalshi, binance)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    w = ds.windows[0]
+    # Build the same MarketView the harness would expose to a strategy.
+    view = _view(w, tick=w.ticks[0], now=w.ticks[0].ts, position=None)
+    assert view.strike_usd == 77_100.0
+    assert view.cap_strike_usd == 77_200.0
+
+
+def test_t_prefix_market_cap_is_none() -> None:
+    """T-prefix / KXBTC15M markets must have cap_strike_usd=None on the
+    window so existing threshold-style strategies see no change."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    _insert_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=90_000.0, close_time_ms=close_ms,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, 90,
+        prices=[90_500.0] * 90,
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    w = ds.windows[0]
+    assert w.cap_strike_usd is None
+    # Threshold predicate (S_T > strike) still applies.
+    assert w.resolution == "yes"
+
+
+def test_corrupt_range_with_cap_leq_floor_falls_back_to_threshold() -> None:
+    """Defensive: if a markets row has cap <= floor, the loader treats it
+    as a threshold market (cap=None) rather than a degenerate range."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    # cap_strike_usd == strike_usd → degenerate; loader should clear it.
+    _insert_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=77_100.0, close_time_ms=close_ms,
+        cap_strike_usd=77_100.0,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, 90,
+        prices=[77_300.0] * 90,  # above the floor → YES under threshold
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    w = ds.windows[0]
+    # Degenerate range → treated as threshold; final 77300 > floor 77100 → YES.
+    assert w.cap_strike_usd is None
+    assert w.resolution == "yes"
+
+
+def test_mixed_t_and_b_prefix_dataset_resolves_independently() -> None:
+    """A single DB with both T-prefix and B-prefix markets yields
+    correctly-resolved windows for each, using the right predicate."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+
+    # T-prefix at 77000; B-prefix bin 77100-77200.
+    t_ticker = "KXBTC-26MAY1417-T77000.00"
+    _insert_market(
+        kalshi, ticker=t_ticker, series="KXBTC",
+        strike_usd=77_000.0, close_time_ms=close_ms,
+    )
+    b_ticker = "KXBTC-26MAY1417-B77150"
+    _insert_market(
+        kalshi, ticker=b_ticker, series="KXBTC",
+        strike_usd=77_100.0, close_time_ms=close_ms,
+        cap_strike_usd=77_200.0,
+    )
+    for tk in (t_ticker, b_ticker):
+        for i in range(5):
+            _insert_trade(
+                kalshi, ticker=tk,
+                ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+            )
+
+    # Final BTC = 77150: above T's 77000 (T→YES), inside B's bin (B→YES).
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, 90,
+        prices=[77_150.0] * 90,
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    by_ticker = {w.market_ticker: w for w in ds.windows}
+    assert by_ticker[t_ticker].cap_strike_usd is None
+    assert by_ticker[t_ticker].resolution == "yes"
+    assert by_ticker[b_ticker].cap_strike_usd == 77_200.0
+    assert by_ticker[b_ticker].resolution == "yes"
+
+
+def test_legacy_markets_schema_still_loads_t_prefix_windows() -> None:
+    """End-to-end backward compat: a markets table without cap_strike_usd
+    column (pre-Sprint-5-Day-7) still loads cleanly; all rows behave as
+    threshold markets."""
+    kalshi = _open_kalshi_db_with_legacy_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-T90000.00"
+    _insert_legacy_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=90_000.0, close_time_ms=close_ms,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(
+        binance, open_ms - 5 * 60_000, 90,
+        prices=[90_500.0] * 90,
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    assert w.cap_strike_usd is None
+    assert w.strike_usd == 90_000.0
+    assert w.resolution == "yes"  # final 90500 > strike 90000
