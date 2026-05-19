@@ -18,11 +18,18 @@
 > - **Step B integration (`47c15b0`):** `consensus_external.py` + `external_sources=` kwarg on `generate_real_kalshi_windows`. Per-window external is the mean across all sources; `disagreement_bps` is populated on each `ExternalSnapshot`. 14 new tests; 953 total. Backward-compat: omitting `external_sources` rebuilds the v1 single-Binance path.
 > - **Sweep CLI Step B (`54a2fa7`):** `sweep_type1.py --coinbase-db PATH` plumbs consensus external through the sweep entry point. Verified end-to-end on v2 KXBTC15M data — 96 windows generated with both backward-compat (binance only) and consensus (binance + coinbase) modes.
 > - **6h pilot in flight:** launched at ~12:46 local. Heartbeat at ~9 min shows accepted=83,020, live_conns=1, 22 Parquet partitions, 3.26 MB. Pilot task is session-bound to the Claude shell — for a true overnight run, launch from a separate terminal.
+> - **Pilot COMPLETED cleanly:** 6h, 350 heartbeats, 25 workers spawned / 24 cleanly stopped, **1,820,569 ticks across 26 markets, 63.1 MB Parquet**. Zero warn/error lines beyond the normal `capture_cancelled` at duration end. Spot-check on `181500-00`: 149,532 rows split across 3 connections with monotonic seqs within each conn → multi-connection resilience worked as designed.
+> - **Orderbook reconstructor + arb probe v2 (`2e0e27d`):** new `src/phantom/backtest/orderbook.py` parses the delta stream into book state with `yes_bid` / `no_bid` / `yes_ask` / `crossed_arb_cents` accessors. Probe replayed all 1.82M events. Result with single-connection filter (correct multi-conn handling): **16 crossed-book events in 1,156,214 = 0.0014%, max 2c, total time 0.0s (sub-second).** Spread distribution: **78% at 1c, 15% at 2c, 3% at 0c**. **Passive arb on KXBTC15M is DEAD.** This is the third independent dead-strategy finding of Sprint 5 (Type 1, Type 2, arb).
+>
+> **Strategic pivot decision (recorded 2026-05-18, end of Day 6):**
+> User chose **(b) different universe + (c) asymmetric info** hybrid, with **strong emphasis on (b)**. The KXBTC15M directional and arb theses are exhausted; the strategies we've designed are too slow / too symmetric for a market that's 78% at 1c spread. Next session targets:
+>  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
+>  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-18 (Day 6 — Step A pilot in flight, Step B integration shipped end-to-end through sweep CLI)
-**Last commit:** `54a2fa7` — `feat(scripts): sweep_type1 --coinbase-db enables consensus external`
-**Branch state:** 61 commits ahead of `origin/main`
-**Tests:** 953 passing, ruff clean
+**Last touched:** 2026-05-18 (Day 6 — pilot banked 1.82M ticks; orderbook reconstructor + arb probe v2 ran; passive arb is DEAD on KXBTC15M; strategic pivot to (b)+(c))
+**Last commit:** `2e0e27d` — `feat(backtest): orderbook reconstructor + arb probe v2 - KXBTC15M is too tight for arb`
+**Branch state:** 64 commits ahead of `origin/main`
+**Tests:** 990 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -43,6 +50,7 @@
 | `3fd47ae` | Day 6 — **Pool frame-loss root cause fixed**: `Frame.sequence` now reads top-level `seq` (Kalshi prod schema) with msg fallback. L2 dedupe was silently dropping every tick because sequence=None. 90s smoke post-fix: accepted=10,121 in 60s (~169 fps), 4 Parquet partitions written. Pilot is unblocked. |
 | `47c15b0` | Day 6 — **Step B integration**: `consensus_external.py` + `external_sources` kwarg on the kalshi_db loader. Per-window external is the mean across sources; `disagreement_bps` populated on each `ExternalSnapshot`. +14 tests. |
 | `54a2fa7` | Day 6 — **Sweep CLI Step B**: `--coinbase-db PATH` flag on `sweep_type1.py`. Verified end-to-end on v2 dataset (96 windows generated in both backward-compat and consensus modes). |
+| `2e0e27d` | Day 6 — **Orderbook reconstructor + arb probe v2**: replays delta stream into book state (`yes_bid`/`no_bid`/`crossed_arb_cents`). Probe on 1.82M pilot ticks shows **16 crossed events in 1.16M = 0.0014%, max 2c**. **Passive arb is dead on KXBTC15M** — third dead-strategy of Sprint 5. +37 tests. |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -63,7 +71,64 @@ The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val
 
 **Sprint 4 acceptance #2 addendum (updated):** With Sprint 5 hindsight, both Type 1 AND Type 2 fail when stress-tested against full-window data. The BTC-vs-strike directional architecture doesn't have edge on KXBTC15M.
 
-## What's next (Sprint 5 Days 6+) — Step A shipped, now run the pilot + Step B integration
+## What's next (Sprint 5 Day 7+) — pivot to (b) different universe + (c) asymmetric info
+
+The KXBTC15M efforts are complete and unambiguous: Type 1 dead, Type 2 dead, passive arb dead. The market is too efficient for the strategy classes we've been designing. **Don't keep retesting on this universe.** The infrastructure built is reusable; the next session points it at a different market.
+
+### Primary: KXBTC B-prefix range bins
+
+The natural next universe within Kalshi's BTC complex:
+
+- **Structure:** per hour, ~30+ bins covering a range of BTC outcomes (e.g., 90000–90250, 90250–90500, ...). Only ONE bin wins. The losing bins go to 0.
+- **Currently filtered out:** `scripts/backfill_kxbtc.py` rejects B-prefix at enumeration via `parse_btc_threshold` (which returns None for B-prefix). The reason was Day 1-2 cost-control (B-prefix is the bulk of the ~300K settled markets in 3 months).
+- **Why it might have edge:** multi-bin layout fragments liquidity. Each individual bin sees less volume than a single binary threshold → less competition → maybe spread / external-margin edges survive.
+- **Schema:** bins have both `floor_strike` AND `cap_strike`, and the YES predicate is `floor_strike <= final_btc < cap_strike` (vs T-prefix's `final_btc > floor_strike`). The `KalshiBtcMarket` abstraction (`d0d759e`) already separates strike from predicate so range markets can be added without breaking T-prefix or KXBTC15M.
+
+**Next-session plan:**
+
+1. **Probe live B-prefix** (1-2h, no commits yet):
+   - Use `list_active_markets` to enumerate KXBTC B-prefix tickers right now.
+   - Sample one active market and one settled market via `/markets/trades`.
+   - Confirm bin structure, schema, volume profile.
+   - Compare per-bin trade counts to T-prefix and KXBTC15M.
+
+2. **If volume / spread profile looks promising:**
+   - Extend `parse_btc_threshold` or add `parse_btc_range` for B-prefix.
+   - Generalize `backfill_kxbtc.py` to handle B-prefix (NOT rejecting at enumeration).
+   - Run a 1-day scoped backfill (single hour × 30 bins ≈ small, fast).
+   - Smoke-test the kalshi_db loader against the new data.
+
+3. **If B-prefix has visible spread / per-bin volume**, design a strategy that:
+   - Reads consensus external (Binance + Coinbase) at window open
+   - Computes a per-bin implied probability from external + a BTC volatility model (Sprint 3 hybrid loader already has the synth-vol primitives)
+   - Bets a bin where market price < implied probability − margin
+   - Compares to a 1-bin-at-a-time baseline; the multi-bin structure means each entry has multiple natural neighbors to weigh
+
+### Secondary: asymmetric-info layer
+
+The consensus-external machinery (`47c15b0`, `54a2fa7`) is already in place; what's missing is a SIGNAL — when does external move ahead of Kalshi?
+
+Two specific avenues worth probing **alongside** the B-prefix work:
+
+- **BRTI publication windows:** if Kalshi settles on CF Benchmarks BRTI's 1-min average, there's a ~1-minute window where BRTI publishes the previous minute's index. Markets might be slow to react during/after publication. Probe: sample mid-prices at BRTI-publication minute boundaries vs other minutes.
+- **External lead/lag at high-vol moments:** during sharp BTC moves, does Kalshi's mid lag Binance/Coinbase by N seconds? Probe: cross-correlate yes_mid (orderbook reconstructor) against consensus external in the banked pilot data.
+
+If a clear lead exists, fold it into the B-prefix strategy as a confidence weight: "bet bin X only when external has moved Y bps in the last Z seconds and Kalshi hasn't reflected it yet."
+
+### What NOT to do next session
+
+- **Don't re-test Type 1 / Type 2 on KXBTC15M with consensus external.** The sweep CLI supports it (`--coinbase-db`) but the dead calls are already definitive. Coinbase moving the per-window external mid by a few bps won't revive a strategy that's structurally arbitraged.
+- **Don't dive into market-making.** It's option (a) and the user explicitly chose (b)+(c). Market-making needs order routing + fee modeling we haven't built; it's a Sprint 6+ topic.
+- **Don't run another orderbook pilot on KXBTC15M.** The 6h sample is enough — 1.82M events with 16 crossed in 1.16M is statistically definitive. Re-running won't surface a different conclusion.
+
+### Open infrastructure to keep in mind
+
+- **Pool L2 dedupe (key=(market, seq)) is broken across conns.** Each conn has its own seq space (per-subscription), so the same Kalshi event gets accepted multiple times under different (conn_id, seq) labels. The probe v2 fix is consumer-side (filter to one conn). A proper fix is producer-side: dedupe key should be (market, conn_id, seq) OR the recorder should sort/dedupe across conns post-hoc. Flagged in `2e0e27d`'s commit message; out of scope until it becomes a real problem.
+- **Live `mid_price_cents` accessor on Frame still looks for `msg.yes_bid`/`msg.yes_ask`.** Prod payload has neither. Not affecting Step A (capture mode bypasses L3 stale-tick guard), but a strategy that uses `view.external.disagreement_bps` for skips needs this fixed before live trading.
+
+---
+
+## ARCHIVED: What's next (Sprint 5 Day 6+) — original Step A direction
 
 **Strategic direction (recorded 2026-05-17):** user picked #4 pure arbitrage as primary, #3 settlement-source-aware external in parallel. The arb engine and the BRTI-proxy external feed each other — better external pricing tightens "fair value" bounds for arb decisions. Constraints: TUI-only (no HTTP server per PDF security argument), execution-speed focus, high-liquidity contracts.
 
@@ -889,6 +954,9 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+2e0e27d  feat(backtest): orderbook reconstructor + arb probe v2 - KXBTC15M is too tight for arb
+4bcd5e7  docs(journal): Sprint 5 Day 6 - Step A debug arc + Step B integration
+00f038d  docs(handoff): Day 6 end-state - Step B fully shipped, pilot in flight
 54a2fa7  feat(scripts): sweep_type1 --coinbase-db enables consensus external
 47c15b0  feat(backtest): Step B integration - multi-source consensus external loader
 80db447  docs(handoff): Day 6 - Step A frame-loss fixed (3fd47ae); 6h pilot unblocked
@@ -955,4 +1023,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. The next session has everything it needs. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to the user's strategic direction: arb (#4) primary + settlement-source-aware external (#3) in parallel. **Day 6 delivered the entire stack:** Coinbase backfill banked (`30c9c38`), Step A frame-loss debugged and fixed (`3fd47ae`), Step B integration shipped through loader (`47c15b0`) and sweep CLI (`54a2fa7`). The 6h Step A pilot is running as of session-end (heartbeat at ~9 min showed accepted=83,020 — on track for ~3 million ticks / ~130 MB by completion). **Next session priorities:** (1) verify pilot output banked cleanly, (2) consensus-external re-sweep on v2 data (Type 2 worth a retest with the less-biased external), (3) arb-detection strategy on the banked orderbook + consensus external. 953 tests all-green, ruff clean, 61 commits ahead of `origin/main`.
+That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to user-chosen arb (#4) + consensus-external (#3). **Day 6 delivered the entire stack end-to-end** plus debugged the Step A pool frame-loss (`3fd47ae`) plus ran the 6h pilot to completion (1.82M ticks, 26 markets) plus shipped the orderbook reconstructor + arb probe v2 (`2e0e27d`). **The decisive finding:** with single-conn replay, only **16 crossed-book events in 1.16M (0.0014%, max 2c)**. Passive arb is dead on KXBTC15M. Combined with Type 1 and Type 2 also being dead, three independent dead-strategy findings make the verdict unambiguous: **KXBTC15M is too efficient for our strategy classes.** Next-session pivot is **(b) different universe + (c) asymmetric info**, with strong emphasis on (b) — probe KXBTC B-prefix range bins (currently filtered out at enumeration) as the natural Kalshi-native pivot, and layer consensus external as the signal. 990 tests all-green, ruff clean, 64 commits ahead of `origin/main`.
