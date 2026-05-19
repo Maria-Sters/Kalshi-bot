@@ -26,9 +26,9 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-18 (Day 6 — pilot banked 1.82M ticks; orderbook reconstructor + arb probe v2 ran; passive arb is DEAD on KXBTC15M; strategic pivot to (b)+(c))
-**Last commit:** `2e0e27d` — `feat(backtest): orderbook reconstructor + arb probe v2 - KXBTC15M is too tight for arb`
-**Branch state:** 64 commits ahead of `origin/main`
+**Last touched:** 2026-05-18 (Day 7 — B-prefix probe complete: 196 active bins, structural arb closed by makers, alpha-source pivot needed)
+**Last commit:** `e21f272` — `feat(scripts): KXBTC B-prefix cross-bin arb probe - structural insight, no instant arb`
+**Branch state:** 66 commits ahead of `origin/main`
 **Tests:** 990 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
@@ -51,6 +51,7 @@
 | `47c15b0` | Day 6 — **Step B integration**: `consensus_external.py` + `external_sources` kwarg on the kalshi_db loader. Per-window external is the mean across sources; `disagreement_bps` populated on each `ExternalSnapshot`. +14 tests. |
 | `54a2fa7` | Day 6 — **Sweep CLI Step B**: `--coinbase-db PATH` flag on `sweep_type1.py`. Verified end-to-end on v2 dataset (96 windows generated in both backward-compat and consensus modes). |
 | `2e0e27d` | Day 6 — **Orderbook reconstructor + arb probe v2**: replays delta stream into book state (`yes_bid`/`no_bid`/`crossed_arb_cents`). Probe on 1.82M pilot ticks shows **16 crossed events in 1.16M = 0.0014%, max 2c**. **Passive arb is dead on KXBTC15M** — third dead-strategy of Sprint 5. +37 tests. |
+| `e21f272` | Day 7 — **B-prefix universe probe**: 196 active bins (vs 4 T-prefix), `strike_type="between"` schema, $250 bin width. Cross-bin arb test on 118 bins: sum(yes_bid)=$0.89 / sum(yes_ask)=$3.73 → no instant arb. Near-spot bins have 1-3c spreads. B-prefix has structure but needs an **alpha source** for edge — pivots Sprint 5 endgame to the (c) layer (BRTI publication windows + external lead/lag). |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -75,34 +76,44 @@ The train diagnostic (`scripts/analyze_type2_train_cohorts.py`) revealed the val
 
 The KXBTC15M efforts are complete and unambiguous: Type 1 dead, Type 2 dead, passive arb dead. The market is too efficient for the strategy classes we've been designing. **Don't keep retesting on this universe.** The infrastructure built is reusable; the next session points it at a different market.
 
-### Primary: KXBTC B-prefix range bins
+### Primary: KXBTC B-prefix range bins — **characterized; now build the alpha-source layer**
 
-The natural next universe within Kalshi's BTC complex:
+Day 7 probe (`e21f272`) ran against live prod and answered the open questions. Summary:
 
-- **Structure:** per hour, ~30+ bins covering a range of BTC outcomes (e.g., 90000–90250, 90250–90500, ...). Only ONE bin wins. The losing bins go to 0.
-- **Currently filtered out:** `scripts/backfill_kxbtc.py` rejects B-prefix at enumeration via `parse_btc_threshold` (which returns None for B-prefix). The reason was Day 1-2 cost-control (B-prefix is the bulk of the ~300K settled markets in 3 months).
-- **Why it might have edge:** multi-bin layout fragments liquidity. Each individual bin sees less volume than a single binary threshold → less competition → maybe spread / external-margin edges survive.
-- **Schema:** bins have both `floor_strike` AND `cap_strike`, and the YES predicate is `floor_strike <= final_btc < cap_strike` (vs T-prefix's `final_btc > floor_strike`). The `KalshiBtcMarket` abstraction (`d0d759e`) already separates strike from predicate so range markets can be added without breaking T-prefix or KXBTC15M.
+**Inventory:** 196 active B-prefix markets vs 4 T-prefix. B-prefix is the dominant KXBTC sub-universe. Events have 30-118 bins each (varies with implied volatility range).
 
-**Next-session plan:**
+**Schema:** `floor_strike` + `cap_strike` + `strike_type="between"` + `yes_sub_title="$X to Y.YY"`. Bins are $250 wide at current BTC volatility (~$80k spot). Settlement is the same 60s-BRTI-average engine as KXBTC15M.
 
-1. **Probe live B-prefix** (1-2h, no commits yet):
-   - Use `list_active_markets` to enumerate KXBTC B-prefix tickers right now.
-   - Sample one active market and one settled market via `/markets/trades`.
-   - Confirm bin structure, schema, volume profile.
-   - Compare per-bin trade counts to T-prefix and KXBTC15M.
+**Volume profile:** sparser than KXBTC15M (~75 trades/event across 34 bins for a sample hour — 7 of 34 bins traded, concentrated near spot + a couple speculative far-out bets). Per-bin density is reasonable.
 
-2. **If volume / spread profile looks promising:**
-   - Extend `parse_btc_threshold` or add `parse_btc_range` for B-prefix.
-   - Generalize `backfill_kxbtc.py` to handle B-prefix (NOT rejecting at enumeration).
-   - Run a 1-day scoped backfill (single hour × 30 bins ≈ small, fast).
-   - Smoke-test the kalshi_db loader against the new data.
+**Cross-bin arb test (the structural pivot point):**
+- SUM(yes_bid) across 118 bins = **$0.89** (11c below $1.00 — bid-side maker spread)
+- SUM(yes_ask) across 118 bins = **$3.73** ($2.73 above $1.00 — wide far-out asks)
+- **No instant cross-bin arb** — market makers close the gap. The structural completeness check is satisfied within maker spread.
 
-3. **If B-prefix has visible spread / per-bin volume**, design a strategy that:
-   - Reads consensus external (Binance + Coinbase) at window open
-   - Computes a per-bin implied probability from external + a BTC volatility model (Sprint 3 hybrid loader already has the synth-vol primitives)
-   - Bets a bin where market price < implied probability − margin
-   - Compares to a 1-bin-at-a-time baseline; the multi-bin structure means each entry has multiple natural neighbors to weigh
+**Near-spot bins behave like real markets:**
+
+| Bin | floor | yes_bid | yes_ask | spread |
+|---|---:|---:|---:|---:|
+| B76950 | 76,900 | $0.20 | $0.23 | 3c |
+| B77050 | 77,000 | $0.20 | $0.21 | **1c** |
+| B77150 | 77,100 | $0.15 | $0.18 | 3c |
+
+**Strategic conclusion:** B-prefix has all the *structural* pieces but no free arb. Edge requires an **alpha source** — predicting BTC's close better than the orderbook implies. This is the (c) asymmetric-info layer; (b) is the universe pivot that's now confirmed.
+
+### Three concrete next-session tasks (in order)
+
+1. **Generalize the backfill for B-prefix.**
+   - `scripts/backfill_kxbtc.py` currently REJECTS B-prefix at enumeration via `parse_btc_threshold` returning `None`. Need to either: (a) add `parse_btc_range(ticker, market_record)` for `strike_type=="between"`, or (b) extend `KalshiBtcMarket.from_market_record` to accept both `floor_strike` AND `cap_strike` and store them.
+   - The pagination machinery + cursor handling + HTTP/2 reconnect all work as-is. Only enumeration + market-table writes need the new schema.
+   - Run a 1-day scoped backfill of B-prefix trades (~30 bins × 24 hours × 14 days = ~10k tickers in 14 days; estimate ~1-2h runtime). Smoke-test the resulting DuckDB shape.
+
+2. **Backfill BRTI tick data alongside B-prefix.** CF Benchmarks publishes the BRTI 1-min index at a known cadence. The settlement value for each market is the simple average of the 60s of BRTI before close. If we can pull BRTI tick history from CF Benchmarks' public API, we get ground-truth settlement values + can study BRTI's lag-vs-Binance/Coinbase during high-vol minutes. Worth probing CF Benchmarks' rate-limited public endpoints first.
+
+3. **Design the alpha-source experiment** (offline, no live trading):
+   - For each settled B-prefix bin, compute `implied_prob = P(BTC closes in [floor, cap] | BTC at minute T, vol assumption)`. The Sprint 3 hybrid loader already has Black-Scholes-style implied-vol primitives; refit those for short-horizon (~10-15 min) BTC.
+   - At minute T (e.g., 10 minutes before close), pull the bin's orderbook mid and compare to `implied_prob`. If `implied_prob > orderbook_mid + 2c` on a meaningful fraction of bins, that's the edge.
+   - Test on backfilled B-prefix data once it's banked. If the offline numbers look real (Sharpe > 1, edge > 1c/trade after fees), promote to a strategy with the kalshi_db loader.
 
 ### Secondary: asymmetric-info layer
 
@@ -954,6 +965,8 @@ If steps 1-6 all pass, you're set. Step 7's interpretation depends on what happe
 ## Reference — recent commit chain
 
 ```
+e21f272  feat(scripts): KXBTC B-prefix cross-bin arb probe - structural insight, no instant arb
+0425651  docs(handoff): arb dead - pivot to (b) different universe + (c) asymmetric info
 2e0e27d  feat(backtest): orderbook reconstructor + arb probe v2 - KXBTC15M is too tight for arb
 4bcd5e7  docs(journal): Sprint 5 Day 6 - Step A debug arc + Step B integration
 00f038d  docs(handoff): Day 6 end-state - Step B fully shipped, pilot in flight
@@ -1023,4 +1036,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses (Type 1 page-cap artifact; Type 2 config-selection artifact). Days 4-5 pivoted to user-chosen arb (#4) + consensus-external (#3). **Day 6 delivered the entire stack end-to-end** plus debugged the Step A pool frame-loss (`3fd47ae`) plus ran the 6h pilot to completion (1.82M ticks, 26 markets) plus shipped the orderbook reconstructor + arb probe v2 (`2e0e27d`). **The decisive finding:** with single-conn replay, only **16 crossed-book events in 1.16M (0.0014%, max 2c)**. Passive arb is dead on KXBTC15M. Combined with Type 1 and Type 2 also being dead, three independent dead-strategy findings make the verdict unambiguous: **KXBTC15M is too efficient for our strategy classes.** Next-session pivot is **(b) different universe + (c) asymmetric info**, with strong emphasis on (b) — probe KXBTC B-prefix range bins (currently filtered out at enumeration) as the natural Kalshi-native pivot, and layer consensus external as the signal. 990 tests all-green, ruff clean, 64 commits ahead of `origin/main`.
+That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses, Days 4-5 banked consensus-external infra, **Day 6 banked 1.82M orderbook ticks and proved passive arb on KXBTC15M is dead** (16 crossed-book events in 1.16M = 0.0014%, max 2c), **Day 7 characterized the B-prefix universe** as the structural pivot: 196 active bins per snapshot, $250 bin width, `strike_type="between"` schema, sum(yes_bid)=$0.89 / sum(yes_ask)=$3.73 across 118 bins (no instant cross-bin arb — makers close the gap), near-spot bins with clean 1-3c spreads. **The verdict:** B-prefix has the structural pieces but no free arb; edge requires an **alpha source**, which is exactly the (c) asymmetric-info layer the user already chose to pursue. Three concrete next-session tasks in order: (1) generalize `backfill_kxbtc.py` to handle B-prefix `strike_type="between"`, (2) probe CF Benchmarks BRTI tick history for settlement-ground-truth + lead/lag analysis, (3) design the alpha-source experiment offline on backfilled data. 990 tests all-green, ruff clean, 66 commits ahead of `origin/main`.
