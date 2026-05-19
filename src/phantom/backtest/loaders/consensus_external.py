@@ -117,3 +117,71 @@ def lookup_consensus_at(
         disagreement_bps=disagreement_bps,
         contributing_names=names,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ConsensusBar:
+    """One minute of consensus external price (Sprint 5 Day 8).
+
+    Where `lookup_consensus_at` returns a single snapshot, this carries
+    a per-minute time series: the mean close price across all sources
+    that have a bar at the same `open_ms`. Used by realized-vol
+    estimators that need a series of consecutive 1m closes ending at
+    the prediction time.
+
+    `contributing_sources` is the count of sources that had a bar at
+    this minute; equal to `len(sources)` when all sources are aligned,
+    smaller when one source has a gap. Downstream code can choose to
+    skip bars below a minimum-source threshold.
+    """
+    open_ms: int
+    close_price: float
+    contributing_sources: int
+
+
+def read_consensus_klines(
+    sources: Sequence[ExternalKlineSource],
+    start_ms: int,
+    end_ms: int,
+) -> list[ConsensusBar]:
+    """Read aligned 1m bars from consensus sources in `[start_ms, end_ms]`.
+
+    For each `open_ms` that appears in any source within the range,
+    returns one ConsensusBar whose `close_price` is the mean across
+    all sources that have a bar at that timestamp.
+
+    The output is sorted ascending by `open_ms` so callers can feed
+    `[bar.close_price for bar in bars]` straight into a realized-vol
+    estimator that assumes evenly-spaced consecutive prices.
+
+    Returns `[]` when `sources` is empty or no source has any bars in
+    range — caller decides whether that's a hard skip (vol estimate
+    unavailable) or a degraded path.
+
+    All sources are assumed to share the same bar interval (typically
+    `"1m"`). Mixing intervals across sources at the same timestamp
+    would still work — they'd align if they happen to share open_ms
+    boundaries — but is not the intended use.
+    """
+    if not sources:
+        return []
+
+    bars_by_open_ms: dict[int, list[float]] = {}
+    for src in sources:
+        bars = read_klines(
+            src.conn, src.symbol,
+            start_ms, end_ms,
+            interval=src.interval,
+        )
+        for bar in bars:
+            bars_by_open_ms.setdefault(bar.open_ms, []).append(bar.close_price)
+
+    out: list[ConsensusBar] = []
+    for open_ms in sorted(bars_by_open_ms):
+        closes = bars_by_open_ms[open_ms]
+        out.append(ConsensusBar(
+            open_ms=open_ms,
+            close_price=sum(closes) / len(closes),
+            contributing_sources=len(closes),
+        ))
+    return out

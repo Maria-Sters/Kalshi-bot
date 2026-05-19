@@ -20,9 +20,11 @@ from phantom.backtest.loaders.binance_historical import (
 )
 from phantom.backtest.loaders.coinbase_historical import open_coinbase_db
 from phantom.backtest.loaders.consensus_external import (
+    ConsensusBar,
     ConsensusLookup,
     ExternalKlineSource,
     lookup_consensus_at,
+    read_consensus_klines,
 )
 
 # -------------------- fixtures --------------------
@@ -245,3 +247,164 @@ def test_picks_most_recent_bar_in_lookback() -> None:
         assert result.price == 90_100.0
     finally:
         binance.close()
+
+
+# -------------------- read_consensus_klines --------------------
+
+
+def test_read_consensus_klines_empty_sources_returns_empty() -> None:
+    assert read_consensus_klines([], 0, 1_000_000) == []
+
+
+def test_read_consensus_klines_single_source_returns_per_minute_series() -> None:
+    """One source, 5 bars in range → 5 ConsensusBars with contributing_sources=1."""
+    binance = open_binance_db(":memory:")
+    try:
+        start = 1_700_000_000_000
+        _seed(binance, symbol="BTCUSDT", start_ms=start,
+              prices=[90_000.0, 90_010.0, 90_020.0, 90_030.0, 90_040.0])
+        src = ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance")
+        bars = read_consensus_klines([src], start, start + 4 * 60_000)
+        assert [b.close_price for b in bars] == [
+            90_000.0, 90_010.0, 90_020.0, 90_030.0, 90_040.0,
+        ]
+        assert all(b.contributing_sources == 1 for b in bars)
+        assert [b.open_ms for b in bars] == [
+            start + i * 60_000 for i in range(5)
+        ]
+    finally:
+        binance.close()
+
+
+def test_read_consensus_klines_two_sources_averages_aligned_bars() -> None:
+    """Binance 90k + Coinbase 90.2k → consensus 90.1k per minute, both contributing."""
+    binance = open_binance_db(":memory:")
+    coinbase = open_coinbase_db(":memory:")
+    try:
+        start = 1_700_000_000_000
+        _seed(binance, symbol="BTCUSDT", start_ms=start,
+              prices=[90_000.0] * 5)
+        _seed(coinbase, symbol="BTC-USD", start_ms=start,
+              prices=[90_200.0] * 5)
+        sources = [
+            ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance"),
+            ExternalKlineSource(conn=coinbase, symbol="BTC-USD", name="coinbase"),
+        ]
+        bars = read_consensus_klines(sources, start, start + 4 * 60_000)
+        assert len(bars) == 5
+        for b in bars:
+            assert b.close_price == 90_100.0
+            assert b.contributing_sources == 2
+    finally:
+        binance.close()
+        coinbase.close()
+
+
+def test_read_consensus_klines_handles_per_minute_gaps_independently() -> None:
+    """When one source has a gap at minute K, that minute's consensus uses
+    only the source that's present at K — `contributing_sources` reflects it."""
+    binance = open_binance_db(":memory:")
+    coinbase = open_coinbase_db(":memory:")
+    try:
+        start = 1_700_000_000_000
+        # Binance has 5 contiguous bars.
+        _seed(binance, symbol="BTCUSDT", start_ms=start,
+              prices=[90_000.0] * 5)
+        # Coinbase only has minutes 0, 1, 3, 4 — minute 2 is missing.
+        from phantom.backtest.loaders.coinbase_historical import (
+            insert_klines as cb_insert,
+        )
+        cb_records = [
+            KlineRecord(
+                symbol="BTC-USD", interval="1m",
+                open_ms=start + minute_idx * 60_000,
+                open_price=90_200.0, high_price=90_200.0, low_price=90_200.0,
+                close_price=90_200.0, volume=1.0,
+            )
+            for minute_idx in (0, 1, 3, 4)
+        ]
+        cb_insert(coinbase, cb_records)
+
+        sources = [
+            ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance"),
+            ExternalKlineSource(conn=coinbase, symbol="BTC-USD", name="coinbase"),
+        ]
+        bars = read_consensus_klines(sources, start, start + 4 * 60_000)
+        assert len(bars) == 5
+        # Minutes 0, 1, 3, 4: both sources contribute → mean=90100.
+        # Minute 2: only Binance → 90000.
+        prices_by_minute = {b.open_ms: b for b in bars}
+        assert prices_by_minute[start + 2 * 60_000].close_price == 90_000.0
+        assert prices_by_minute[start + 2 * 60_000].contributing_sources == 1
+        for minute_idx in (0, 1, 3, 4):
+            bar = prices_by_minute[start + minute_idx * 60_000]
+            assert bar.close_price == 90_100.0
+            assert bar.contributing_sources == 2
+    finally:
+        binance.close()
+        coinbase.close()
+
+
+def test_read_consensus_klines_sorted_ascending_by_open_ms() -> None:
+    """Output order must be open_ms ascending — required for the realized-vol
+    consumer that assumes consecutive evenly-spaced prices."""
+    binance = open_binance_db(":memory:")
+    try:
+        start = 1_700_000_000_000
+        # Seed bars out-of-order by inserting in reverse — `_seed` builds
+        # them in ascending order so we craft this differently.
+        records = [
+            KlineRecord(
+                symbol="BTCUSDT", interval="1m",
+                open_ms=start + i * 60_000,
+                open_price=90_000.0 + i, high_price=90_000.0 + i,
+                low_price=90_000.0 + i, close_price=90_000.0 + i,
+                volume=1.0,
+            )
+            for i in [3, 1, 4, 0, 2]
+        ]
+        insert_klines(binance, records)
+        src = ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance")
+        bars = read_consensus_klines([src], start, start + 4 * 60_000)
+        assert [b.open_ms for b in bars] == [
+            start + i * 60_000 for i in range(5)
+        ]
+        # Close prices in ascending-minute order.
+        assert [b.close_price for b in bars] == [
+            90_000.0, 90_001.0, 90_002.0, 90_003.0, 90_004.0,
+        ]
+    finally:
+        binance.close()
+
+
+def test_read_consensus_klines_outside_range_excluded() -> None:
+    """Bars before start_ms or after end_ms must be excluded."""
+    binance = open_binance_db(":memory:")
+    try:
+        start = 1_700_000_000_000
+        _seed(binance, symbol="BTCUSDT", start_ms=start,
+              prices=[90_000.0 + i for i in range(10)])  # 10 minutes
+        src = ExternalKlineSource(conn=binance, symbol="BTCUSDT", name="binance")
+        # Query minutes 3..6 only.
+        bars = read_consensus_klines(
+            [src], start + 3 * 60_000, start + 6 * 60_000,
+        )
+        assert len(bars) == 4
+        assert [b.close_price for b in bars] == [
+            90_003.0, 90_004.0, 90_005.0, 90_006.0,
+        ]
+    finally:
+        binance.close()
+
+
+def test_consensus_bar_is_frozen_dataclass() -> None:
+    """Sanity: ConsensusBar must be hashable + immutable (frozen=True)."""
+    import dataclasses
+    bar = ConsensusBar(open_ms=1, close_price=2.0, contributing_sources=3)
+    # frozen=True → setattr raises FrozenInstanceError
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        bar.close_price = 5.0  # type: ignore[misc]
+    # Hashable, equal instances hash identically.
+    assert hash(bar) == hash(
+        ConsensusBar(open_ms=1, close_price=2.0, contributing_sources=3)
+    )
