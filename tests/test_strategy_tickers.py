@@ -185,13 +185,112 @@ def test_from_market_record_kxbtc15m_missing_close_time_returns_none() -> None:
     assert from_market_record(rec) is None
 
 
-def test_from_market_record_kxbtc_b_prefix_returns_none() -> None:
-    """B-prefix range markets remain unsupported."""
+def test_from_market_record_b_prefix_missing_strikes_returns_none() -> None:
+    """B-prefix record without floor_strike + cap_strike is rejected."""
     rec = {
         "ticker": "KXBTC-26MAY1417-B90625",
         "close_time": "2026-05-14T17:00:00Z",
     }
     assert from_market_record(rec) is None
+
+
+def test_from_market_record_b_prefix_happy_path() -> None:
+    """Sprint 5 Day 7: B-prefix range bin with both strikes parses."""
+    rec = {
+        "ticker": "KXBTC-26MAY1917-B86125",
+        "close_time": "2026-05-19T21:00:00Z",
+        "floor_strike": 86000.0,
+        "cap_strike": 86249.99,
+        "strike_type": "between",
+    }
+    m = from_market_record(rec)
+    assert m is not None
+    assert m.ticker == "KXBTC-26MAY1917-B86125"
+    assert m.series == "KXBTC"
+    assert m.strike_usd == 86000.0
+    assert m.cap_strike_usd == 86249.99
+
+
+def test_from_market_record_b_prefix_works_without_strike_type_field() -> None:
+    """Ticker-shape alone (B-prefix pattern) is enough to detect range bins.
+
+    Some discovery responses may omit `strike_type`; the parser falls
+    back to the ticker pattern when both strikes are present.
+    """
+    rec = {
+        "ticker": "KXBTC-26MAY1917-B86125",
+        "close_time": "2026-05-19T21:00:00Z",
+        "floor_strike": 86000.0,
+        "cap_strike": 86249.99,
+        # No strike_type key
+    }
+    m = from_market_record(rec)
+    assert m is not None
+    assert m.cap_strike_usd == 86249.99
+
+
+def test_from_market_record_b_prefix_cap_below_floor_returns_none() -> None:
+    """Defensive: a malformed range where cap <= floor is rejected."""
+    rec = {
+        "ticker": "KXBTC-26MAY1917-B86125",
+        "close_time": "2026-05-19T21:00:00Z",
+        "floor_strike": 86000.0,
+        "cap_strike": 85000.0,  # below floor
+        "strike_type": "between",
+    }
+    assert from_market_record(rec) is None
+
+
+def test_from_market_record_b_prefix_zero_strikes_returns_none() -> None:
+    """A B-prefix record with 0 strikes is malformed."""
+    rec = {
+        "ticker": "KXBTC-26MAY1917-B86125",
+        "close_time": "2026-05-19T21:00:00Z",
+        "floor_strike": 0.0,
+        "cap_strike": 86249.99,
+        "strike_type": "between",
+    }
+    assert from_market_record(rec) is None
+
+
+def test_from_market_record_t_prefix_does_not_set_cap_strike() -> None:
+    """Single-threshold markets must have cap_strike_usd = None."""
+    rec = {
+        "ticker": "KXBTC-26MAY1417-T90749.99",
+        "close_time": "2026-05-14T17:00:00Z",
+    }
+    m = from_market_record(rec)
+    assert m is not None
+    assert m.cap_strike_usd is None
+
+
+def test_from_market_record_kxbtc15m_does_not_set_cap_strike() -> None:
+    """KXBTC15M is a single-threshold series; cap_strike_usd = None."""
+    rec = {
+        "ticker": "KXBTC15M-26MAY160830-30",
+        "close_time": "2026-05-16T08:30:00Z",
+        "floor_strike": 78039.08,
+    }
+    m = from_market_record(rec)
+    assert m is not None
+    assert m.cap_strike_usd is None
+
+
+def test_from_market_record_strike_type_between_non_b_prefix_returns_none() -> None:
+    """Defensive: strike_type='between' on a non-B-prefix ticker is rejected."""
+    rec = {
+        "ticker": "KXBTC15M-26MAY160830-30",
+        "close_time": "2026-05-16T08:30:00Z",
+        "floor_strike": 78039.08,
+        "cap_strike": 78289.99,
+        "strike_type": "between",
+    }
+    # Should still resolve as KXBTC15M (the B-prefix detector requires
+    # ticker pattern match), but won't be treated as a range bin.
+    m = from_market_record(rec)
+    # Either: rejected outright (conservative), OR treated as KXBTC15M
+    # without cap. We choose conservative-reject to flag schema confusion.
+    assert m is None
 
 
 def test_from_market_record_non_btc_series_returns_none() -> None:

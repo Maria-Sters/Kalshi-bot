@@ -29,6 +29,12 @@ class MarketCandidate:
     `floor_strike` is the per-ticker strike value for KXBTC15M markets (the
     captured prior-window BRTI anchor). KXBTC T-prefix markets encode their
     strike in the ticker string itself and leave this field None.
+
+    `cap_strike` + `strike_type` are populated for B-prefix range markets
+    (Sprint 5 Day 7+): a B-prefix bin has BOTH a floor and a cap, and
+    `strike_type == "between"`. For T-prefix and KXBTC15M, `cap_strike`
+    is None and `strike_type` is "greater_or_equal" (or empty if the
+    discovery response omitted it).
     """
 
     ticker: str
@@ -37,6 +43,8 @@ class MarketCandidate:
     open_interest: int
     close_time: str
     floor_strike: float | None = None
+    cap_strike: float | None = None
+    strike_type: str = ""
 
 
 def _candidate_from_dict(d: dict) -> MarketCandidate | None:
@@ -44,12 +52,18 @@ def _candidate_from_dict(d: dict) -> MarketCandidate | None:
     ticker = d.get("ticker")
     if not ticker:
         return None
-    raw_strike = d.get("floor_strike")
+    raw_floor = d.get("floor_strike")
     floor_strike: float | None
-    if isinstance(raw_strike, (int, float)) and raw_strike > 0:
-        floor_strike = float(raw_strike)
+    if isinstance(raw_floor, (int, float)) and raw_floor > 0:
+        floor_strike = float(raw_floor)
     else:
         floor_strike = None
+    raw_cap = d.get("cap_strike")
+    cap_strike: float | None
+    if isinstance(raw_cap, (int, float)) and raw_cap > 0:
+        cap_strike = float(raw_cap)
+    else:
+        cap_strike = None
     return MarketCandidate(
         ticker=str(ticker),
         status=str(d.get("status", "")),
@@ -57,6 +71,8 @@ def _candidate_from_dict(d: dict) -> MarketCandidate | None:
         open_interest=int(d.get("open_interest", 0) or 0),
         close_time=str(d.get("close_time", "")),
         floor_strike=floor_strike,
+        cap_strike=cap_strike,
+        strike_type=str(d.get("strike_type", "")),
     )
 
 

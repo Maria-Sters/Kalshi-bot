@@ -90,8 +90,12 @@ CREATE TABLE IF NOT EXISTS markets (
     ticker TEXT PRIMARY KEY,
     series TEXT NOT NULL,
     strike_usd DOUBLE NOT NULL,
-    close_time_ms BIGINT NOT NULL
+    close_time_ms BIGINT NOT NULL,
+    cap_strike_usd DOUBLE
 );
+-- Backward compat: pre-Sprint-5-Day-7 DBs lack the cap_strike_usd column.
+-- DuckDB tolerates ADD COLUMN IF NOT EXISTS on existing tables.
+ALTER TABLE markets ADD COLUMN IF NOT EXISTS cap_strike_usd DOUBLE;
 """
 
 
@@ -135,21 +139,27 @@ def upsert_progress(
 def upsert_market(
     conn: duckdb.DuckDBPyConnection, market: KalshiBtcMarket,
 ) -> None:
-    """Insert or update the (ticker, series, strike, close_time) record.
+    """Insert or update the markets row for one ticker.
 
     The loader prefers this table over ticker-string parsing because
     KXBTC15M strike + close_time cannot be derived from the ticker alone.
+    Sprint 5 Day 7: `cap_strike_usd` is set for B-prefix range bins;
+    None for single-threshold T-prefix and KXBTC15M markets.
     """
     conn.execute(
         """
-        INSERT INTO markets (ticker, series, strike_usd, close_time_ms)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO markets (ticker, series, strike_usd, close_time_ms, cap_strike_usd)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (ticker) DO UPDATE SET
             series = EXCLUDED.series,
             strike_usd = EXCLUDED.strike_usd,
-            close_time_ms = EXCLUDED.close_time_ms
+            close_time_ms = EXCLUDED.close_time_ms,
+            cap_strike_usd = EXCLUDED.cap_strike_usd
         """,
-        [market.ticker, market.series, market.strike_usd, market.close_time_ms],
+        [
+            market.ticker, market.series, market.strike_usd,
+            market.close_time_ms, market.cap_strike_usd,
+        ],
     )
 
 
@@ -274,12 +284,15 @@ def _candidate_to_record(cand: MarketCandidate) -> dict[str, object]:
     Bridges discovery's projected `MarketCandidate` back to the original
     dict shape so the unified ticker/strike resolution in
     `from_market_record` can be applied without re-fetching the full
-    market record.
+    market record. Sprint 5 Day 7 added `cap_strike` and `strike_type`
+    pass-through for B-prefix range bin support.
     """
     return {
         "ticker": cand.ticker,
         "close_time": cand.close_time,
         "floor_strike": cand.floor_strike,
+        "cap_strike": cand.cap_strike,
+        "strike_type": cand.strike_type,
     }
 
 
@@ -324,12 +337,15 @@ async def backfill_series(
         max_settled_ts=end_ms // 1000,
     )
     in_range = [c for c in all_candidates if _within_range(c, start_ms, end_ms)]
-    # Filter to BTC markets we can strategy-trade: KXBTC T-prefix (strike
-    # encoded in ticker) AND KXBTC15M (strike via floor_strike on the
-    # market record). B-prefix range markets and other non-BTC series
-    # return None from `from_market_record` and are skipped — Sprint 4
-    # Day 8 finding showed KXBTC T-prefix has poor pre-resolution micro-
-    # structure, so most live signal is expected to come from KXBTC15M.
+    # Filter to BTC markets we can strategy-trade. As of Sprint 5 Day 7,
+    # `from_market_record` accepts three shapes:
+    #   - KXBTC T-prefix:  strike encoded in ticker (single threshold)
+    #   - KXBTC15M:        strike from `floor_strike` (single threshold,
+    #                      15-min cadence)
+    #   - KXBTC B-prefix:  floor + cap from the market record (range bin,
+    #                      `strike_type == "between"`, Sprint 5 Day 7+)
+    # Other series (KXSPX, KXETH, etc.) and any record that fails its
+    # shape's prerequisites return None and are skipped.
     parsed_markets: list[tuple[MarketCandidate, KalshiBtcMarket]] = []
     for cand in in_range:
         m = from_market_record(_candidate_to_record(cand))

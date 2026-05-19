@@ -33,6 +33,16 @@ _THRESHOLD_RE = re.compile(
     r"^(?P<series>KXBTC)-(?P<datehour>\d+[A-Z]+\d+)-T(?P<price>\d+(?:\.\d+)?)$"
 )
 
+# KXBTC-<datehour>-B<bin_id>
+# B-prefix range markets. Bin_id is typically the midpoint of the range
+# (e.g. B86125 covers $86,000 to $86,249.99 with midpoint $86,125), but
+# we don't parse the bin_id - the actual floor/cap come from the market
+# record's `floor_strike` and `cap_strike` fields (more reliable than
+# inferring from the ticker tail). Sprint 5 Day 7 added support.
+_RANGE_RE = re.compile(
+    r"^(?P<series>KXBTC)-(?P<datehour>\d+[A-Z]+\d+)-B(?P<bin>\d+(?:\.\d+)?)$"
+)
+
 # KXBTC15M-<datetimecode>-<bin>
 # The datetimecode is YYMMMDDHHMM (e.g. 26MAY160830 = 2026-May-16 08:30).
 # The bin tail is a free-form alphanumeric event identifier.
@@ -53,15 +63,27 @@ class BtcThresholdTicker:
 class KalshiBtcMarket:
     """A BTC market with strike + close-time resolved from ticker AND record.
 
-    Unifies KXBTC (T-prefix, strike-in-ticker) and KXBTC15M (strike-from-
-    market-record). Downstream code (backfill enumeration, loaders,
-    strategy entry rules) should consume this type instead of branching
-    on ticker shape.
+    Unifies three series shapes:
+      - KXBTC T-prefix: single threshold (strike from ticker, e.g.
+        ``-T90749.99``). YES iff ``final_btc > strike_usd``.
+        ``cap_strike_usd`` is None.
+      - KXBTC15M: single threshold (strike from ``floor_strike`` on the
+        market record). YES iff ``final_btc >= strike_usd``. Same shape
+        as T-prefix from the loader's perspective.
+      - KXBTC B-prefix: RANGE bin (Sprint 5 Day 7 addition). Both
+        ``strike_usd`` (floor) AND ``cap_strike_usd`` are set. YES iff
+        ``floor_strike <= final_btc < cap_strike``.
+
+    Downstream code (backfill enumeration, loaders, strategy entry rules)
+    should consume this type instead of branching on ticker shape.
+    ``cap_strike_usd is None`` is the test for "this is a single-threshold
+    market" vs "this is a range bin".
     """
     ticker: str
     series: str          # "KXBTC" or "KXBTC15M"
     strike_usd: float
     close_time_ms: int
+    cap_strike_usd: float | None = None  # Set only for B-prefix range bins.
 
 
 def parse_btc_threshold(ticker: str) -> BtcThresholdTicker | None:
@@ -123,9 +145,9 @@ def from_market_record(rec: Any) -> KalshiBtcMarket | None:
 
     Returns None when the record is not a recognized BTC market shape:
       - missing/non-string ticker
-      - B-prefix KXBTC (range markets — not currently strategy-supported)
       - non-BTC series (KXSPX, KXETH, etc.)
       - KXBTC15M with no `floor_strike` or no parseable `close_time`
+      - B-prefix without both `floor_strike` and `cap_strike`
 
     For KXBTC T-prefix: strike comes from the ticker. Close_time prefers
     the market record's `close_time` field when present (authoritative);
@@ -134,6 +156,13 @@ def from_market_record(rec: Any) -> KalshiBtcMarket | None:
     For KXBTC15M: strike from `rec["floor_strike"]`, close_time from
     `rec["close_time"]`. Both are required — ticker-only parsing cannot
     produce these.
+
+    For KXBTC B-prefix (Sprint 5 Day 7): floor_strike + cap_strike both
+    required from the record. Returns a `KalshiBtcMarket` with
+    `cap_strike_usd` set (the distinguishing field for range bins).
+    Detected via the `strike_type == "between"` field on the record OR
+    by ticker-shape fallback (B-prefix pattern) when strike_type is
+    absent. Both paths cross-check that cap > floor.
     """
     if not isinstance(rec, dict):
         return None
@@ -153,6 +182,32 @@ def from_market_record(rec: Any) -> KalshiBtcMarket | None:
             series=parsed.series,
             strike_usd=parsed.threshold_usd,
             close_time_ms=close_ms,
+        )
+
+    # KXBTC B-prefix range bin: ticker shape + both strikes on the record.
+    # Detected either by `strike_type == "between"` OR by ticker pattern.
+    if _RANGE_RE.match(ticker) is not None or rec.get("strike_type") == "between":
+        if _RANGE_RE.match(ticker) is None:
+            # strike_type says between, but ticker isn't B-prefix shape.
+            # Conservative: reject - probably a different series.
+            return None
+        floor = rec.get("floor_strike")
+        cap = rec.get("cap_strike")
+        if not isinstance(floor, (int, float)) or floor <= 0:
+            return None
+        if not isinstance(cap, (int, float)) or cap <= 0:
+            return None
+        if cap <= floor:
+            return None
+        close_ms = _parse_iso_close_time_ms(rec.get("close_time"))
+        if close_ms is None:
+            return None
+        return KalshiBtcMarket(
+            ticker=ticker,
+            series="KXBTC",
+            strike_usd=float(floor),
+            close_time_ms=close_ms,
+            cap_strike_usd=float(cap),
         )
 
     if _KXBTC15M_RE.match(ticker) is not None:

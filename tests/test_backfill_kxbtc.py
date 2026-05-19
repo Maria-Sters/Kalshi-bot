@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import duckdb
+
 from phantom.kalshi.historical import Trade
 
 
@@ -168,6 +170,113 @@ def test_candidate_to_record_round_trips_to_kalshi_btc_market() -> None:
     assert m_market is not None
     assert m_market.series == "KXBTC15M"
     assert m_market.strike_usd == 78039.08
+
+
+def test_upsert_market_writes_cap_strike_for_b_prefix(tmp_path: Path) -> None:
+    """Sprint 5 Day 7: B-prefix range bins persist both strikes."""
+    from phantom.strategy.tickers import KalshiBtcMarket
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        m = KalshiBtcMarket(
+            ticker="KXBTC-26MAY1917-B86125",
+            series="KXBTC",
+            strike_usd=86000.0,
+            cap_strike_usd=86249.99,
+            close_time_ms=1779570000000,
+        )
+        bf.upsert_market(conn, m)
+        rows = conn.execute(
+            "SELECT ticker, series, strike_usd, close_time_ms, cap_strike_usd "
+            "FROM markets",
+        ).fetchall()
+        assert rows == [(
+            "KXBTC-26MAY1917-B86125",
+            "KXBTC",
+            86000.0,
+            1779570000000,
+            86249.99,
+        )]
+    finally:
+        conn.close()
+
+
+def test_upsert_market_writes_null_cap_for_single_threshold(
+    tmp_path: Path,
+) -> None:
+    """T-prefix and KXBTC15M markets persist cap_strike_usd as NULL."""
+    from phantom.strategy.tickers import KalshiBtcMarket
+    conn = bf.open_duckdb(tmp_path / "test.duckdb")
+    try:
+        m = KalshiBtcMarket(
+            ticker="KXBTC-26MAY1417-T90749.99",
+            series="KXBTC",
+            strike_usd=90749.99,
+            close_time_ms=1778778000000,
+        )
+        bf.upsert_market(conn, m)
+        rows = conn.execute(
+            "SELECT cap_strike_usd FROM markets WHERE ticker = ?",
+            ["KXBTC-26MAY1417-T90749.99"],
+        ).fetchall()
+        assert rows == [(None,)]
+    finally:
+        conn.close()
+
+
+def test_candidate_to_record_round_trips_b_prefix() -> None:
+    """B-prefix candidate -> record -> KalshiBtcMarket with cap_strike."""
+    from phantom.kalshi.discovery import MarketCandidate
+    from phantom.strategy.tickers import from_market_record
+
+    cand = MarketCandidate(
+        ticker="KXBTC-26MAY1917-B86125", status="active",
+        volume=0, open_interest=0,
+        close_time="2026-05-19T21:00:00Z",
+        floor_strike=86000.0,
+        cap_strike=86249.99,
+        strike_type="between",
+    )
+    m = from_market_record(bf._candidate_to_record(cand))
+    assert m is not None
+    assert m.series == "KXBTC"
+    assert m.strike_usd == 86000.0
+    assert m.cap_strike_usd == 86249.99
+
+
+def test_open_duckdb_adds_cap_strike_column_to_existing_db(
+    tmp_path: Path,
+) -> None:
+    """Backward compat: an old DB without cap_strike_usd gets the column."""
+    db_path = tmp_path / "legacy.duckdb"
+    # Create an old-schema markets table by hand (no cap_strike_usd).
+    legacy = duckdb.connect(str(db_path))
+    try:
+        legacy.execute(
+            """
+            CREATE TABLE markets (
+                ticker TEXT PRIMARY KEY,
+                series TEXT NOT NULL,
+                strike_usd DOUBLE NOT NULL,
+                close_time_ms BIGINT NOT NULL
+            )
+            """
+        )
+        legacy.execute(
+            "INSERT INTO markets VALUES (?, ?, ?, ?)",
+            ["KXBTC-OLD", "KXBTC", 90000.0, 1779570000000],
+        )
+    finally:
+        legacy.close()
+
+    # Now re-open via the backfill's open_duckdb — the ALTER should add the column.
+    conn = bf.open_duckdb(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT ticker, cap_strike_usd FROM markets",
+        ).fetchall()
+        assert rows == [("KXBTC-OLD", None)]
+    finally:
+        conn.close()
 
 
 def test_candidate_to_record_rejects_kxbtc15m_without_floor_strike() -> None:

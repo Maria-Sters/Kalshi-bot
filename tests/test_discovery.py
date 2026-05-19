@@ -102,6 +102,39 @@ def test_candidate_from_dict_floor_strike_non_numeric_ignored() -> None:
     assert c.floor_strike is None
 
 
+def test_candidate_from_dict_b_prefix_populates_cap_and_strike_type() -> None:
+    """Sprint 5 Day 7: B-prefix records expose cap_strike + strike_type='between'."""
+    c = _candidate_from_dict({
+        "ticker": "KXBTC-26MAY1917-B86125",
+        "close_time": "2026-05-19T21:00:00Z",
+        "floor_strike": 86000.0,
+        "cap_strike": 86249.99,
+        "strike_type": "between",
+    })
+    assert c is not None
+    assert c.floor_strike == 86000.0
+    assert c.cap_strike == 86249.99
+    assert c.strike_type == "between"
+
+
+def test_candidate_from_dict_cap_strike_default_none() -> None:
+    """Non-B-prefix records have no cap_strike — field defaults None."""
+    c = _candidate_from_dict({"ticker": "X"})
+    assert c is not None
+    assert c.cap_strike is None
+    assert c.strike_type == ""
+
+
+def test_candidate_from_dict_cap_strike_zero_and_negative_ignored() -> None:
+    """Defensive: zero or negative cap_strike means no usable cap."""
+    c = _candidate_from_dict({"ticker": "X", "cap_strike": 0})
+    assert c is not None
+    assert c.cap_strike is None
+    c2 = _candidate_from_dict({"ticker": "X", "cap_strike": -1.0})
+    assert c2 is not None
+    assert c2.cap_strike is None
+
+
 # -------------------- list_active_markets --------------------
 
 async def test_list_active_filters_out_non_active_status(signer: KalshiSigner) -> None:
