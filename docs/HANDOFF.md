@@ -1,4 +1,4 @@
-# Handoff — Sprint 5 Day 6: Step A pilot UNBLOCKED (schema fix), Coinbase data banked
+# Handoff — Sprint 5 Day 8: alpha-source validation pipeline complete (range loader + offline runner + BRTI banker)
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
@@ -26,10 +26,10 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-18 (Day 7 — Tasks 2 + 1 + 3 all shipped: BRTI access, B-prefix backfill, alpha-source infra. Live probe shows large apparent edges; backtest pending B-prefix data backfill.)
-**Last commit:** `bf1fc51` — `feat(strategy): alpha-source experiment infrastructure + live probe`
-**Branch state:** 70 commits ahead of `origin/main`
-**Tests:** 1043 passing, ruff clean
+**Last touched:** 2026-05-18 (Day 8 — all three next-session tasks shipped: range-aware loader, offline alpha-source experiment runner, BRTI banker. Validation now depends on operator-driven B-prefix backfill + experiment run against the banked CSV.)
+**Last commit:** `89d9992` — `feat(scripts): capture_brti.py - long-running BRTI tick banker (Day 8 Task 3)`
+**Branch state:** 74 commits ahead of `origin/main`
+**Tests:** 1085 passing, ruff clean
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
@@ -55,6 +55,10 @@
 | `35cb53e` | Day 7 **Task 2** — **CF Benchmarks BRTI WS client**: live 1Hz BRTI tick stream accessible via embedded public Basic-auth credentials (`wss://www.cfbenchmarks.com/ws/v4`). `BRTIClient` + `probe_brti.py` + 12 tests. Historical BRTI still paid-only; Coinbase remains the backtest proxy. |
 | `dabc5a6` | Day 7 **Task 1** — **B-prefix backfill support**: `KalshiBtcMarket.cap_strike_usd`, `_RANGE_RE` regex, `from_market_record` B-prefix branch, `markets` table schema migration. Backfill no longer filters B-prefix at enumeration. +14 tests, full backward-compat with pre-Day-7 DBs via `ALTER TABLE IF NOT EXISTS`. |
 | `bf1fc51` | Day 7 **Task 3** — **Alpha-source infra + live probe**: `bin_probability` module (log-normal range-bin prob, threshold prob, edge_cents), `realized_vol` module (annualized sample stdev), `probe_alpha_source.py`. Live run on event 26MAY1821 surfaced apparent edges: **B77150 (−21c), B77350 (+11c), B77250 (+3c)**. Edges UNVALIDATED — backtest pending B-prefix data backfill. +27 tests. |
+| `9fc7bac` | Day 7 close — HANDOFF rewritten for validation-phase next session. |
+| `aa93854` | Day 8 **Task 2a** — **Range-aware `kalshi_db` loader**: `BacktestWindow` + `MarketView` gain `cap_strike_usd`; loader's `_load_markets_index` reads the new column with `BinderException` fallback for the pre-Day-7 schema; main loop uses the range predicate (`floor <= S_T < cap`) when cap is present, threshold predicate otherwise; corrupt `cap <= floor` rows downgrade defensively to threshold. +12 tests. |
+| `b068d25` | Day 8 **Task 2b** — **Offline alpha-source experiment runner**: `scripts/experiment_alpha_source.py` + `read_consensus_klines` helper. Replays banked B-prefix bins through the log-normal model with consensus realized vol, emits per-tick CSV (ticker, ts, spot, sigma, floor, cap, implied_prob, mid, edge, settled_yes) + bucketed summary that reports actual_yes_rate vs market mid by edge band. **The headline check: if rows with edge ≥ +2c settle YES at a higher rate than the market mid implies, the model has signal.** +19 tests. |
+| `89d9992` | Day 8 **Task 3** — **`scripts/capture_brti.py`**: long-running BRTI tick banker. DuckDB schema (`time_ms` PK, dedupes on overlap), batched inserts, reconnect on WS close with partial-buffer flush in `finally`. Ready for operator-driven going-forward banking — the cheap path to a BRTI ground-truth dataset (paid otherwise). +10 tests. |
 
 **v2 dataset banked:** `data/kxbtc15m_v2.duckdb` — 7,227,743 trades / 1,317 markets / 14 days. **5.89× the v1 trade count** at the same time range. Same window/market shape; richer per-window detail.
 
@@ -104,17 +108,22 @@ Day 7 probe (`e21f272`) ran against live prod and answered the open questions. S
 
 **Strategic conclusion:** B-prefix has all the *structural* pieces but no free arb. Edge requires an **alpha source** — predicting BTC's close better than the orderbook implies. This is the (c) asymmetric-info layer; (b) is the universe pivot that's now confirmed.
 
-### Day 7 Tasks 1, 2, 3 — all shipped this session
+### Day 7 + Day 8 Tasks — all shipped
 
 | Task | Deliverable | Commit |
 |---|---|---|
-| 2 (BRTI access) | `BRTIClient` + `probe_brti.py` + 12 tests. Live 1Hz tick stream working via Basic-auth on `wss://www.cfbenchmarks.com/ws/v4`. | `35cb53e` |
-| 1 (B-prefix backfill) | `KalshiBtcMarket.cap_strike_usd`, range-aware `from_market_record`, `markets` table schema migration with `ALTER TABLE IF NOT EXISTS`. +14 tests. | `dabc5a6` |
-| 3 (alpha-source infra) | `bin_probability` + `realized_vol` math + `probe_alpha_source.py`. +27 tests. Live probe surfaced apparent edges. | `bf1fc51` |
+| D7-2 (BRTI access) | `BRTIClient` + `probe_brti.py` + 12 tests. Live 1Hz tick stream via Basic-auth. | `35cb53e` |
+| D7-1 (B-prefix backfill) | `KalshiBtcMarket.cap_strike_usd`, range-aware `from_market_record`, schema migration. +14 tests. | `dabc5a6` |
+| D7-3 (alpha-source infra) | `bin_probability` + `realized_vol` math + `probe_alpha_source.py`. +27 tests. | `bf1fc51` |
+| D8-2a (range-aware loader) | `BacktestWindow`/`MarketView` `cap_strike_usd`; loader range predicate + backward-compat fallback. +12 tests. | `aa93854` |
+| D8-2b (offline runner) | `read_consensus_klines` helper + `scripts/experiment_alpha_source.py` with CSV emit + bucketed summary. +19 tests. | `b068d25` |
+| D8-3 (BRTI banker) | `scripts/capture_brti.py` long-running banker with DuckDB persistence + reconnect. +10 tests. | `89d9992` |
 
-### Three concrete next-session tasks (validation phase)
+### Three concrete next-session tasks (operator validation phase)
 
-1. **Operator: run the B-prefix backfill.** Task 1 enabled it; the actual backfill is operator-driven.
+The infra is built end-to-end. What remains is operator-driven: bank data, run the experiment, read the result.
+
+1. **Operator: run the B-prefix backfill.** Day 7 Task 1 enabled it; the backfill is operator-driven.
    ```powershell
    # Suggested 7-day scope (~50k-100k markets, ~3-6h runtime).
    $env:PATH = "C:\Users\Tulu\.local\bin;$env:PATH"
@@ -126,24 +135,33 @@ Day 7 probe (`e21f272`) ran against live prod and answered the open questions. S
        --db data\kxbtc_bprefix.duckdb `
        > data\kxbtc_bprefix_$(Get-Date -Format 'yyyyMMdd_HHmmss').log 2>&1
    ```
-   Verify resulting DB has `cap_strike_usd` populated for the B-prefix rows and `None` for T-prefix rows.
+   Verify the resulting DB has `cap_strike_usd` populated for B-prefix rows and NULL for T-prefix rows.
 
-2. **Build the offline alpha-source backtest runner.** Two pieces:
-   - **Extend `kalshi_db` loader** to use the range predicate when `cap_strike_usd IS NOT NULL` in the markets table (Kalshi convention: `floor <= final < cap`). Without this, B-prefix windows resolve incorrectly. ~20-line patch + integration tests.
-   - **`scripts/experiment_alpha_source.py`** that, for each settled B-prefix bin:
-     - Computes spot + realized vol at time T (e.g., open + 5 min) from banked Binance + Coinbase data
-     - Computes `implied_prob` per `bin_probability.bin_implied_probability`
-     - Reads the bin's trade-mid at time T from the banked Kalshi trades
-     - Reports per-bin (predicted edge, actual outcome) tuples + aggregate stats: Sharpe of "bet bins with |edge| >= K" over a parameter sweep on K, ROC AUC of edge sign vs outcome.
-   - Decide threshold based on results. The live probe's −21c and +11c edges are the open question: are they real or a model artifact?
+2. **Operator: run the offline alpha-source experiment.** Day 8 Tasks 2a + 2b shipped the runner; this is just executing it and reading the headline.
+   ```powershell
+   uv run python scripts/experiment_alpha_source.py `
+       --start $start --end $end `
+       --kalshi-db data\kxbtc_bprefix.duckdb `
+       --output data\experiments\alpha_source_$start`_$end.csv
+   ```
+   The script prints a bucketed summary by edge band. The decisive numbers:
+   - `edge >= +2c` subset: `actual_yes_rate - market_mid_pct` (the delta). If positive → model surfaces underpriced bins.
+   - `edge <= -2c` subset: same delta but inverted — if negative, model surfaces overpriced bins.
+   - If both deltas are within ~±1c of zero across thousands of rows: the model is noise. Pivot to a different alpha source (BRTI lead/lag, IV-regime conditioning, etc.).
+   - If one or both show consistent direction: build the entry/exit logic + fee model next.
 
-3. **Capture BRTI live alongside the next Step A pilot.** Mirror `capture_orderbook.py` for BRTI ticks — a small `scripts/capture_brti.py` that uses `BRTIClient` and writes per-day Parquet. Runs in parallel with orderbook capture so each market has both its book and the BRTI ground-truth banked. Operator-driven; no Claude-session work needed.
+3. **Operator (optional, parallel): start `capture_brti.py` going forward.** Day 8 Task 3 ships the banker. Once a few weeks of BRTI ticks accumulate, the kalshi_db loader's `external_sources` can swap from Binance/Coinbase proxy to actual BRTI for ground-truth settlement values.
+   ```powershell
+   # Indefinite background run (use a separate terminal or task scheduler):
+   uv run python scripts/capture_brti.py
+   ```
 
 ### Optional follow-up infra
 
-- **Range-aware `kalshi_db` loader.** Currently treats B-prefix bins as single-threshold (uses `floor` as `strike_usd`, predicate is `final > strike`). For backtest accuracy on banked B-prefix data, needs the range path. Already flagged in `dabc5a6`'s commit message.
-- **Consensus external in `probe_alpha_source.py`.** Currently uses Binance alone for spot + vol. Wire `lookup_consensus_at` to use Binance + Coinbase mean as in the backtest loader.
-- **Fee + spread modeling.** The alpha-source edge_cents is raw; net edge after Kalshi's taker fee (~7c per dollar of position on Kalshi, depending on entry price) is lower. The fee_model from Sprint 2 (`phantom.backtest.fees`) can be layered in the backtest runner.
+- **Consensus external in `probe_alpha_source.py`.** The OFFLINE runner (`experiment_alpha_source.py`) already uses consensus Binance + Coinbase; only the LIVE probe is still Binance-alone. Low-priority — the live probe is for spot-checks, not validation.
+- **Fee + spread modeling.** The runner's `edge_cents` is raw. Net edge after Kalshi's taker fee (~7c per dollar of position, depending on entry price) is lower. The Sprint 2 `KalshiFeeModel` can be layered in once the validation step shows raw edge has signal.
+- **PnL / Sharpe / ROC AUC computation** from the CSV. The current summary reports edge-bucket calibration; an explicit "bet bins with |edge| >= K" sweep would produce the per-K Sharpe / win rate. Add as a separate `scripts/analyze_alpha_source.py` once the operator confirms raw-edge signal exists.
+- **Actual orderbook bid/ask** instead of the kalshi_db loader's synthesized `±spread/2`. The loader still reconstructs bid/ask from observed trade prices. For B-prefix bins with sparse trades, this can mis-state the mid. Plumbing the Parquet orderbook recorder's L2 snapshots into the kalshi_db loader is a sprint-level effort.
 
 ### Secondary: asymmetric-info layer
 
@@ -1070,4 +1088,4 @@ Tags: `sprint-0-complete`, `sprint-2-complete`, `sprint-3-complete`. `sprint-1-c
 
 ---
 
-That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses; Days 4-5 banked consensus-external infra; Day 6 banked 1.82M orderbook ticks + proved KXBTC15M arb is dead; **Day 7 characterized the B-prefix universe and shipped all three planned tasks**: BRTI WS access (`35cb53e`), B-prefix backfill support (`dabc5a6`), and the alpha-source math + live probe (`bf1fc51`). **The live probe surfaced apparent multi-cent edges on near-spot B-prefix bins** (B77150 at −21c, B77350 at +11c) but these are UNVALIDATED — they could be real or a log-normal-with-constant-vol model artifact. Next-session work is validation: (1) operator runs the B-prefix backfill (Task 1 enabled it; just operator-driven), (2) build the offline backtest runner + range-aware `kalshi_db` loader extension to test whether the live edges materialize against actual settlements, (3) optionally start capturing BRTI live alongside the next orderbook pilot for going-forward ground truth. 1043 tests all-green, ruff clean, 70 commits ahead of `origin/main`.
+That's it. **Sprint 4 closed.** Sprint 5 Days 1-3 killed both directional theses; Days 4-5 banked consensus-external infra; Day 6 banked 1.82M orderbook ticks + proved KXBTC15M arb is dead; Day 7 characterized the B-prefix universe and shipped BRTI access + B-prefix backfill + alpha-source math; **Day 8 closed the validation pipeline**: range-aware `kalshi_db` loader (`aa93854`), offline `experiment_alpha_source.py` runner with consensus-vol + bucketed actual_yes_rate vs market summary (`b068d25`), and `capture_brti.py` going-forward BRTI banker (`89d9992`). The live probe's UNVALIDATED edges (B77150 at −21c, B77350 at +11c) can now be tested against banked settlements — the model either has signal or it doesn't, and the runner reports the decisive numbers. Next session is operator-driven: (1) run the B-prefix backfill, (2) run `experiment_alpha_source.py` against the banked CSV + read the `edge >= +2c` vs `market mid` delta, (3) optionally start `capture_brti.py` for going-forward BRTI banking. Engineering next-steps depend on the experiment result — build entry/exit + fees if signal, pivot alpha source if not. 1085 tests all-green, ruff clean, 74 commits ahead of `origin/main`.
