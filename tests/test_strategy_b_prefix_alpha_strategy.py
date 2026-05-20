@@ -364,3 +364,185 @@ def test_realized_vol_finite_check() -> None:
     assert sigma is not None
     assert math.isfinite(sigma)
     assert sigma > 0
+
+
+# -----------------------------------------------------------------------------
+# End-to-end integration: strategy through the real harness on loader windows
+# -----------------------------------------------------------------------------
+
+
+def test_e2e_strategy_through_run_backtest_emits_trade() -> None:
+    """End-to-end smoke: load a B-prefix window from kalshi_db (with
+    recent_prices populated by the loader), run BPrefixAlphaStrategy
+    through `run_backtest`, verify it produced exactly one entry that
+    held to settlement and the PnL accounts for the outcome.
+
+    This is the most important integration test in the file - it
+    confirms the strategy plugs into the existing harness end-to-end.
+    """
+    import duckdb
+
+    from phantom.backtest.harness import run_backtest
+    from phantom.backtest.loaders.binance_historical import (
+        KlineRecord,
+        insert_klines,
+        open_binance_db,
+    )
+    from phantom.backtest.loaders.kalshi_db import (
+        RealKalshiConfig,
+        generate_real_kalshi_windows,
+    )
+
+    # Build an in-memory Kalshi DB with one B-prefix bin.
+    kalshi = duckdb.connect(":memory:")
+    kalshi.execute("""
+        CREATE TABLE trades (
+            ticker TEXT, ts_ms BIGINT, price_cents INTEGER,
+            count INTEGER, taker_side TEXT,
+            PRIMARY KEY (ticker, ts_ms, price_cents, taker_side, count)
+        );
+        CREATE TABLE markets (
+            ticker TEXT PRIMARY KEY,
+            series TEXT NOT NULL, strike_usd DOUBLE NOT NULL,
+            close_time_ms BIGINT NOT NULL, cap_strike_usd DOUBLE
+        );
+    """)
+    from datetime import UTC, datetime
+    close_ms = int(datetime(2026, 5, 14, 17, tzinfo=UTC).timestamp() * 1000)
+    open_ms = close_ms - 3_600_000
+
+    ticker = "KXBTC-26MAY1417-B77150"
+    kalshi.execute(
+        "INSERT INTO markets VALUES (?, ?, ?, ?, ?)",
+        [ticker, "KXBTC", 77_100.0, close_ms, 77_300.0],
+    )
+    # 5 trades around open+30min (sec_to_close=1800s = inside long band).
+    # Price 5c → mid=5; the model says implied ≈ 24% so edge ≈ +19c
+    # which crosses the 5c minimum gate.
+    for i in range(5):
+        kalshi.execute(
+            "INSERT INTO trades VALUES (?, ?, ?, ?, ?)",
+            [ticker, open_ms + (i + 30) * 60_000, 5, 1, "yes"],
+        )
+
+    # Binance: oscillating prices around 77,150 for vol estimation,
+    # spanning [open - 60min, close + 10min] so all lookups + lookback
+    # are satisfied. amp=30 gives sigma ≈ 0.57 (model-friendly).
+    binance = open_binance_db(":memory:")
+    bars = []
+    for i in range(130):
+        # First 60 bars are pre-open; last 70 cover window + buffer.
+        p = 77_150.0 + (30.0 if i % 2 == 0 else -30.0)
+        bars.append(KlineRecord(
+            symbol="BTCUSDT", interval="1m",
+            open_ms=open_ms - 60 * 60_000 + i * 60_000,
+            open_price=p, high_price=p, low_price=p, close_price=p,
+            volume=1.0,
+        ))
+    insert_klines(binance, bars)
+
+    # Load the window. recent_prices_lookback_minutes default = 30.
+    ds = generate_real_kalshi_windows(
+        kalshi, binance, open_ms - 3_600_000, close_ms + 3_600_000,
+        config=RealKalshiConfig(min_trades_per_window=3),
+    )
+    assert len(ds.windows) == 1
+    w = ds.windows[0]
+    assert w.cap_strike_usd == 77_300.0
+    assert w.strike_usd == 77_100.0
+    assert len(w.external_at_open.recent_prices) >= 30
+    # Final spot ≈ 77150 (oscillating), so resolution = YES.
+    assert w.resolution == "yes"
+
+    # Run BPrefixAlphaStrategy through run_backtest.
+    result = run_backtest(
+        ds.windows,
+        strategy_factory=lambda: BPrefixAlphaStrategy(),
+    )
+
+    # The strategy should have emitted exactly one BUY YES decision
+    # (mid = 5, model implied ≈ 0.24, edge ≈ +19c, sec=1800s).
+    assert result.decisions == 1
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade.market_ticker == ticker
+    assert trade.side == "yes"
+    # Held to settlement; resolution = YES → win at 100c.
+    assert trade.outcome == "win_at_close"
+    assert trade.entry_price_cents == 5 + 1  # ask = mid + 1 with default spread
+    assert trade.exit_price_cents == 100
+    # PnL positive (paid ~6c, redeemed at 100c, minus fees ~0.4c).
+    assert trade.pnl_cents > 80
+
+
+def test_e2e_strategy_skips_window_without_recent_prices() -> None:
+    """If the loader returns recent_prices=() (disabled via lookback=0),
+    BPrefixAlphaStrategy correctly skips the window."""
+    import duckdb
+
+    from phantom.backtest.harness import run_backtest
+    from phantom.backtest.loaders.binance_historical import (
+        KlineRecord,
+        insert_klines,
+        open_binance_db,
+    )
+    from phantom.backtest.loaders.kalshi_db import (
+        RealKalshiConfig,
+        generate_real_kalshi_windows,
+    )
+
+    kalshi = duckdb.connect(":memory:")
+    kalshi.execute("""
+        CREATE TABLE trades (
+            ticker TEXT, ts_ms BIGINT, price_cents INTEGER,
+            count INTEGER, taker_side TEXT,
+            PRIMARY KEY (ticker, ts_ms, price_cents, taker_side, count)
+        );
+        CREATE TABLE markets (
+            ticker TEXT PRIMARY KEY,
+            series TEXT NOT NULL, strike_usd DOUBLE NOT NULL,
+            close_time_ms BIGINT NOT NULL, cap_strike_usd DOUBLE
+        );
+    """)
+    from datetime import UTC, datetime
+    close_ms = int(datetime(2026, 5, 14, 17, tzinfo=UTC).timestamp() * 1000)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    kalshi.execute(
+        "INSERT INTO markets VALUES (?, ?, ?, ?, ?)",
+        [ticker, "KXBTC", 77_100.0, close_ms, 77_300.0],
+    )
+    for i in range(5):
+        kalshi.execute(
+            "INSERT INTO trades VALUES (?, ?, ?, ?, ?)",
+            [ticker, open_ms + (i + 30) * 60_000, 22, 1, "yes"],
+        )
+    binance = open_binance_db(":memory:")
+    bars = [
+        KlineRecord(
+            symbol="BTCUSDT", interval="1m",
+            open_ms=open_ms - 60 * 60_000 + i * 60_000,
+            open_price=77_150.0, high_price=77_150.0,
+            low_price=77_150.0, close_price=77_150.0, volume=1.0,
+        )
+        for i in range(130)
+    ]
+    insert_klines(binance, bars)
+
+    # Disable recent_prices.
+    ds = generate_real_kalshi_windows(
+        kalshi, binance, open_ms - 3_600_000, close_ms + 3_600_000,
+        config=RealKalshiConfig(recent_prices_lookback_minutes=0),
+    )
+    assert len(ds.windows) == 1
+    assert ds.windows[0].external_at_open.recent_prices == ()
+
+    result = run_backtest(
+        ds.windows,
+        strategy_factory=lambda: BPrefixAlphaStrategy(),
+    )
+    # No decisions (window skipped at WindowOpen due to no recent_prices);
+    # the open-skip counts as 1 skip.
+    assert result.decisions == 0
+    assert result.skips >= 1
+    assert result.trades == ()

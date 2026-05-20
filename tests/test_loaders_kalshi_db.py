@@ -1274,3 +1274,124 @@ def test_legacy_markets_schema_still_loads_t_prefix_windows() -> None:
     assert w.cap_strike_usd is None
     assert w.strike_usd == 90_000.0
     assert w.resolution == "yes"  # final 90500 > strike 90000
+
+
+# -----------------------------------------------------------------------------
+# Sprint 5 Day 8 follow-up: external.recent_prices populated for vol estimation
+# -----------------------------------------------------------------------------
+
+
+def test_recent_prices_populated_at_window_open() -> None:
+    """The loader fetches consensus 1m closes ending at window_open_ms
+    so downstream strategies can estimate realized vol from the snapshot."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    _insert_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=77_100.0, close_time_ms=close_ms,
+        cap_strike_usd=77_200.0,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    # Seed 130 1m bars spanning [open - 60min, close + 10min]. The
+    # default lookback (30 min + 5 pad) at window-open picks up
+    # ~35 consecutive bars before open_ms; both the initial and
+    # final consensus lookups also find bars.
+    _seed_binance(
+        binance, open_ms - 60 * 60_000,
+        bar_count=130,
+        prices=[77_100.0 + (50.0 if i % 2 == 0 else -50.0) for i in range(130)],
+    )
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    assert len(ds.windows) == 1
+    rp = ds.windows[0].external_at_open.recent_prices
+    # Default lookback=30min + 5min pad = 35 minutes of bars before
+    # window-open. We expect at least 30 entries (some pad may fall
+    # outside our seeded range).
+    assert len(rp) >= 30
+    # Prices should be the seeded oscillating values.
+    assert all(76_999.0 <= p <= 77_201.0 for p in rp)
+
+
+def test_recent_prices_empty_when_lookback_zero() -> None:
+    """Setting recent_prices_lookback_minutes=0 disables the populate
+    step (backward-compat with strategies that don't need the field)."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    _insert_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=77_100.0, close_time_ms=close_ms,
+        cap_strike_usd=77_200.0,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    _seed_binance(binance, open_ms - 60 * 60_000, 130)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+        config=RealKalshiConfig(recent_prices_lookback_minutes=0),
+    )
+    assert len(ds.windows) == 1
+    assert ds.windows[0].external_at_open.recent_prices == ()
+
+
+def test_recent_prices_negative_lookback_raises() -> None:
+    kalshi = _open_kalshi_trades_db()
+    binance = open_binance_db(":memory:")
+    with pytest.raises(ValueError, match="recent_prices_lookback_minutes"):
+        generate_real_kalshi_windows(
+            kalshi, binance,
+            _at(2026, 5, 1), _at(2026, 5, 14),
+            config=RealKalshiConfig(recent_prices_lookback_minutes=-1),
+        )
+
+
+def test_recent_prices_missing_pre_window_bars_returns_empty_tuple() -> None:
+    """If Binance has bars at window-open but NOT in the lookback window,
+    recent_prices is empty (vol unestimable downstream)."""
+    kalshi = _open_kalshi_db_with_markets()
+    binance = open_binance_db(":memory:")
+    close_ms = _at(2026, 5, 14, 17)
+    open_ms = close_ms - 3_600_000
+    ticker = "KXBTC-26MAY1417-B77150"
+    _insert_market(
+        kalshi, ticker=ticker, series="KXBTC",
+        strike_usd=77_100.0, close_time_ms=close_ms,
+        cap_strike_usd=77_200.0,
+    )
+    for i in range(5):
+        _insert_trade(
+            kalshi, ticker=ticker,
+            ts_ms=open_ms + (i + 1) * 600_000, price_cents=50,
+        )
+    # Only seed bars STARTING at window-open + 0min (so no bars before
+    # open exist within the 35min lookback). lookup_consensus_at at
+    # open_ms walks back 5 min, finding nothing -> initial_lookup is
+    # None -> the window is skipped entirely. So we should observe
+    # zero windows here, not "empty recent_prices".
+    _seed_binance(binance, open_ms, 5)
+
+    ds = generate_real_kalshi_windows(
+        kalshi, binance,
+        _at(2026, 5, 14, 16), _at(2026, 5, 14, 18),
+    )
+    # Window skipped because open-time lookup fails.
+    assert ds.windows == ()

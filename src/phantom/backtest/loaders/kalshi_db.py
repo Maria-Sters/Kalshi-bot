@@ -48,6 +48,7 @@ from phantom.backtest.loaders.binance_historical import DEFAULT_INTERVAL
 from phantom.backtest.loaders.consensus_external import (
     ExternalKlineSource,
     lookup_consensus_at,
+    read_consensus_klines,
 )
 from phantom.strategy.tickers import parse_btc_threshold
 from phantom.strategy.view import ExternalSnapshot
@@ -65,12 +66,19 @@ class RealKalshiConfig:
 
     Binance fields wire to the Sprint 3 cache (`data/binance.duckdb`).
     `symbol` and `interval` mirror `HybridConfig` for consistency.
+
+    `recent_prices_lookback_minutes` (Sprint 5 Day 8) controls how many
+    minutes of consensus 1m closes are loaded into
+    `BacktestWindow.external_at_open.recent_prices` for downstream
+    realized-vol estimation. Default 30 matches the live-probe lookback
+    and BPrefixAlphaStrategy's expectation.
     """
     window_seconds: int = 3600
     spread_cents: int = 2
     min_trades_per_window: int = 3
     binance_symbol: str = "BTCUSDT"
     binance_interval: str = DEFAULT_INTERVAL
+    recent_prices_lookback_minutes: int = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +287,11 @@ def generate_real_kalshi_windows(
         raise ValueError(
             f"min_trades_per_window must be >=1, got {cfg.min_trades_per_window}"
         )
+    if cfg.recent_prices_lookback_minutes < 0:
+        raise ValueError(
+            "recent_prices_lookback_minutes must be >=0, got "
+            f"{cfg.recent_prices_lookback_minutes}"
+        )
 
     # Backward compat: if no external_sources passed, derive from
     # binance_conn + config (the v1 single-source path).
@@ -391,10 +404,23 @@ def generate_real_kalshi_windows(
         else:
             resolution = "yes" if final_btc > strike_usd else "no"
 
+        # Populate recent_prices with consensus 1m closes ending at
+        # window_open_ms. BPrefixAlphaStrategy uses these to estimate
+        # realized vol at window open. The +5min pad lets the bar at the
+        # lookback edge be included even if its open_ms straddles the
+        # boundary (matches `read_consensus_klines` semantics).
+        recent_prices: tuple[float, ...] = ()
+        if cfg.recent_prices_lookback_minutes > 0:
+            lookback_ms = (cfg.recent_prices_lookback_minutes + 5) * 60_000
+            recent_bars = read_consensus_klines(
+                external_sources, open_ms - lookback_ms, open_ms,
+            )
+            recent_prices = tuple(b.close_price for b in recent_bars)
+
         external = ExternalSnapshot(
             price=initial_btc,
             ts=open_ms / 1000.0,
-            recent_prices=(),
+            recent_prices=recent_prices,
             disagreement_bps=initial_lookup.disagreement_bps,
             healthy=True,
         )
