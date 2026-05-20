@@ -162,3 +162,52 @@ def test_parse_args_overrides() -> None:
     assert args.poll_interval == 60.0
     assert args.min_edge_cents == 8.0
     assert args.size == 5
+
+
+def test_parse_args_settle_source_default_proxy() -> None:
+    args = ptbp._parse_args([])
+    assert args.settle_source == "proxy"
+
+
+def test_parse_args_settle_source_kalshi() -> None:
+    args = ptbp._parse_args(["--settle-source", "kalshi"])
+    assert args.settle_source == "kalshi"
+
+
+def test_parse_args_settle_source_rejects_invalid() -> None:
+    import pytest
+    with pytest.raises(SystemExit):
+        ptbp._parse_args(["--settle-source", "bogus"])
+
+
+# -------------------- _parse_market_result --------------------
+
+
+def test_parse_market_result_finalized_yes() -> None:
+    raw = {"market": {"status": "finalized", "result": "yes"}}
+    assert ptbp._parse_market_result(raw) is True
+
+
+def test_parse_market_result_finalized_no() -> None:
+    raw = {"market": {"status": "finalized", "result": "no"}}
+    assert ptbp._parse_market_result(raw) is False
+
+
+def test_parse_market_result_not_finalized_returns_none() -> None:
+    # Active market — not settled yet.
+    raw = {"market": {"status": "active", "result": ""}}
+    assert ptbp._parse_market_result(raw) is None
+    # Settling but not finalized.
+    raw2 = {"market": {"status": "settled", "result": "yes"}}
+    assert ptbp._parse_market_result(raw2) is None
+
+
+def test_parse_market_result_finalized_empty_result_returns_none() -> None:
+    raw = {"market": {"status": "finalized", "result": ""}}
+    assert ptbp._parse_market_result(raw) is None
+
+
+def test_parse_market_result_missing_market_returns_none() -> None:
+    assert ptbp._parse_market_result({}) is None
+    assert ptbp._parse_market_result({"market": None}) is None
+    assert ptbp._parse_market_result({"market": "nope"}) is None

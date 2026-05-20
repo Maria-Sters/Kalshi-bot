@@ -154,6 +154,67 @@ async def _final_btc_at(
     return eligible[-1].close_price
 
 
+def _parse_market_result(raw: dict) -> bool | None:
+    """Extract settled_yes from a Kalshi /markets/{ticker} response.
+
+    Returns True/False once the market is FINALIZED (status="finalized"
+    with result in {"yes","no"}), else None (not yet settled, or
+    unexpected shape). Verified against the live API 2026-05-20: the
+    response is {"market": {"status": "finalized", "result": "yes"|"no",
+    ...}}.
+    """
+    market = raw.get("market") if isinstance(raw, dict) else None
+    if not isinstance(market, dict):
+        return None
+    if market.get("status") != "finalized":
+        return None
+    result = market.get("result")
+    if result == "yes":
+        return True
+    if result == "no":
+        return False
+    return None
+
+
+async def _kalshi_result(rest: KalshiREST, ticker: str) -> bool | None:
+    """settled_yes from Kalshi's finalized market result, or None if the
+    market isn't finalized yet / on error."""
+    try:
+        raw = await rest._request("GET", f"/markets/{ticker}")
+    except Exception as exc:
+        log.warning("market_result_fetch_failed", ticker=ticker, error=str(exc))
+        return None
+    return _parse_market_result(raw if isinstance(raw, dict) else {})
+
+
+async def _resolve_outcome(
+    rest: KalshiREST,
+    client: BinanceHistoricalClient,
+    fill: PaperFill,
+    *,
+    settle_source: str,
+    allow_proxy: bool,
+) -> tuple[bool, str] | None:
+    """Resolve (settled_yes, source_label) for a due position, or None if
+    it can't be settled yet.
+
+    settle_source="kalshi": prefer the real finalized result; if not yet
+    finalized, fall back to the Binance proxy ONLY when `allow_proxy`
+    (the session-end final pass) — otherwise return None to retry next
+    cycle. settle_source="proxy": always use the Binance proxy.
+    """
+    if settle_source == "kalshi":
+        res = await _kalshi_result(rest, fill.ticker)
+        if res is not None:
+            return res, "kalshi"
+        if not allow_proxy:
+            return None  # leave open, retry next cycle
+    final_btc = await _final_btc_at(client, fill.close_ms)
+    if final_btc is None:
+        return None
+    return (fill.floor_usd <= final_btc < fill.cap_usd), "proxy"
+
+
 # ---------- scan + settle ----------
 
 
@@ -274,32 +335,45 @@ async def _scan_once(
 
 
 async def _settle_due(
+    rest: KalshiREST,
     client: BinanceHistoricalClient,
     book: PaperBook,
     *,
+    settle_source: str,
     grace_seconds: float,
+    final_pass: bool,
     trade_log: Path | None,
 ) -> None:
-    """Settle any open paper position whose close_ms + grace has passed."""
+    """Settle any open paper position whose close_ms + grace has passed.
+
+    In `kalshi` settle_source, positions whose market hasn't finalized
+    yet are left open and retried next cycle — UNLESS this is the
+    session-end `final_pass`, where they fall back to the Binance proxy
+    so nothing is left unsettled.
+    """
     now_ms = int(time.time() * 1000)
+    allow_proxy = (settle_source == "proxy") or final_pass
     for fill in book.open_fills():
         if now_ms < fill.close_ms + int(grace_seconds * 1000):
             continue
-        final_btc = await _final_btc_at(client, fill.close_ms)
-        if final_btc is None:
-            continue  # retry next cycle
-        settled_yes = fill.floor_usd <= final_btc < fill.cap_usd
+        outcome = await _resolve_outcome(
+            rest, client, fill,
+            settle_source=settle_source, allow_proxy=allow_proxy,
+        )
+        if outcome is None:
+            continue  # not settleable yet — retry next cycle
+        settled_yes, source = outcome
         trade = book.settle(fill.ticker, settled_yes)
         if trade is None:
             continue
         log.info(
             "paper_settle",
             ticker=fill.ticker, settled_yes=settled_yes, won=trade.won,
-            final_btc=round(final_btc, 2), pnl_cents=round(trade.pnl_cents, 2),
+            source=source, pnl_cents=round(trade.pnl_cents, 2),
         )
         print(
-            f"[PAPER SETTLE] {fill.ticker}  final=${final_btc:,.0f}  "
-            f"{'YES' if settled_yes else 'NO'}  "
+            f"[PAPER SETTLE] {fill.ticker}  "
+            f"{'YES' if settled_yes else 'NO'} ({source})  "
             f"{'WON' if trade.won else 'LOST'}  "
             f"pnl={trade.pnl_cents:+.1f}c",
             flush=True,
@@ -309,7 +383,7 @@ async def _settle_due(
             "ticker": fill.ticker,
             "settled_yes": settled_yes,
             "won": trade.won,
-            "final_btc": final_btc,
+            "settle_source": source,
             "pnl_cents": trade.pnl_cents,
             "risk_cents": trade.risk_cents,
             "fee_cents": trade.fee_cents,
@@ -382,7 +456,8 @@ async def run_paper(args: argparse.Namespace) -> int:
           f"implied=[{args.implied_prob_lo},{args.implied_prob_hi}]  "
           f"size={args.size}", flush=True)
     print(f"  poll={args.poll_interval}s  "
-          f"duration={'infinite' if args.duration <= 0 else f'{args.duration}s'}",
+          f"duration={'infinite' if args.duration <= 0 else f'{args.duration}s'}  "
+          f"settle={args.settle_source}",
           flush=True)
     print("=" * 60, flush=True)
 
@@ -404,8 +479,10 @@ async def run_paper(args: argparse.Namespace) -> int:
                     trade_log=args.trade_log,
                 )
                 await _settle_due(
-                    binance, book,
+                    rest, binance, book,
+                    settle_source=args.settle_source,
                     grace_seconds=args.settle_grace_seconds,
+                    final_pass=False,
                     trade_log=args.trade_log,
                 )
                 if deadline is not None and time.time() >= deadline:
@@ -413,10 +490,13 @@ async def run_paper(args: argparse.Namespace) -> int:
                 await asyncio.sleep(args.poll_interval)
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nInterrupted — settling what we can + summarizing.", flush=True)
-        # Final settle pass for anything already due.
+        # Final settle pass: proxy-fallback any still-unfinalized positions
+        # so the session ends with nothing left open.
         await _settle_due(
-            binance, book,
+            rest, binance, book,
+            settle_source=args.settle_source,
             grace_seconds=args.settle_grace_seconds,
+            final_pass=True,
             trade_log=args.trade_log,
         )
     _print_summary(book, counters)
@@ -438,7 +518,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-vol-samples", type=int, default=10)
     p.add_argument("--settle-grace-seconds", type=float, default=120.0,
                    help="Wait this long past close_time before settling "
-                        "(lets the settlement bar materialize).")
+                        "(lets the settlement bar / finalization materialize).")
+    p.add_argument("--settle-source", choices=("proxy", "kalshi"), default="proxy",
+                   help="proxy (default): Binance 1m close vs floor/cap — "
+                        "matches the backtest, apples-to-apples. kalshi: "
+                        "Kalshi's finalized market result (more live-faithful), "
+                        "falling back to proxy at session end for any market "
+                        "not yet finalized.")
     p.add_argument("--trade-log", type=Path, default=None,
                    help="JSONL path for entries + settlements "
                         "(default data/paper_trades/<timestamp>.jsonl).")
