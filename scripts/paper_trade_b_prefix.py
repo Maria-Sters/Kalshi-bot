@@ -521,6 +521,7 @@ def _print_summary(book: PaperBook, counters: _RunnerCounters) -> None:
     print(f"  scans:            {counters.scans}")
     print(f"  bins seen:        {counters.bins_seen}")
     print(f"  paper entries:    {counters.decisions}")
+    print(f"  cycle errors:     {counters.cycle_errors}")
     s = book.summary()
     print(f"  settled:          {int(s['settled'])}")
     print(f"  open (unsettled): {int(s['open'])}")
@@ -581,23 +582,35 @@ async def run_paper(args: argparse.Namespace) -> int:
             binance = BinanceHistoricalClient(http, base_url=BINANCE_API_BASE)
             try:
                 while True:
-                    await _scan_once(
-                        rest, binance, book, counters,
-                        config=config, series=args.series,
-                        size_per_entry=args.size,
-                        vol_lookback_minutes=args.vol_lookback_minutes,
-                        min_vol_samples=args.min_vol_samples,
-                        trade_log=args.trade_log,
-                    )
-                    await _settle_due(
-                        rest, binance, book,
-                        settle_source=args.settle_source,
-                        brti_buffer=brti_buffer,
-                        brti_min_ticks=args.brti_min_ticks,
-                        grace_seconds=args.settle_grace_seconds,
-                        final_pass=False,
-                        trade_log=args.trade_log,
-                    )
+                    # Per-cycle guard: a transient API error (Kalshi 5xx,
+                    # network blip) must NOT crash a multi-hour unattended
+                    # run. Log it, count it, and retry next poll. Only the
+                    # clean-shutdown signals propagate.
+                    try:
+                        await _scan_once(
+                            rest, binance, book, counters,
+                            config=config, series=args.series,
+                            size_per_entry=args.size,
+                            vol_lookback_minutes=args.vol_lookback_minutes,
+                            min_vol_samples=args.min_vol_samples,
+                            trade_log=args.trade_log,
+                        )
+                        await _settle_due(
+                            rest, binance, book,
+                            settle_source=args.settle_source,
+                            brti_buffer=brti_buffer,
+                            brti_min_ticks=args.brti_min_ticks,
+                            grace_seconds=args.settle_grace_seconds,
+                            final_pass=False,
+                            trade_log=args.trade_log,
+                        )
+                    except (KeyboardInterrupt, asyncio.CancelledError):
+                        raise
+                    except Exception as exc:  # resilience boundary
+                        counters.cycle_errors += 1
+                        log.warning("scan_cycle_error", error=str(exc))
+                        print(f"[WARN] cycle error (continuing): {exc}",
+                              flush=True)
                     if deadline is not None and time.time() >= deadline:
                         break
                     await asyncio.sleep(args.poll_interval)
@@ -605,16 +618,21 @@ async def run_paper(args: argparse.Namespace) -> int:
                 print("\nInterrupted — settling what we can + summarizing.",
                       flush=True)
             # Final settle pass: proxy-fallback any still-unsettled positions
-            # so the session ends with nothing left open.
-            await _settle_due(
-                rest, binance, book,
-                settle_source=args.settle_source,
-                brti_buffer=brti_buffer,
-                brti_min_ticks=args.brti_min_ticks,
-                grace_seconds=args.settle_grace_seconds,
-                final_pass=True,
-                trade_log=args.trade_log,
-            )
+            # so the session ends with nothing left open. Guarded so the
+            # end-of-run summary always prints even if this pass errors.
+            try:
+                await _settle_due(
+                    rest, binance, book,
+                    settle_source=args.settle_source,
+                    brti_buffer=brti_buffer,
+                    brti_min_ticks=args.brti_min_ticks,
+                    grace_seconds=args.settle_grace_seconds,
+                    final_pass=True,
+                    trade_log=args.trade_log,
+                )
+            except Exception as exc:  # keep the end-of-run summary reachable
+                log.warning("final_settle_error", error=str(exc))
+                print(f"[WARN] final settle error: {exc}", flush=True)
     finally:
         if brti_task is not None:
             brti_task.cancel()

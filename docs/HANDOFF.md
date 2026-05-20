@@ -26,9 +26,9 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner → 2 WALL-CLOCK runs. Run #1 caught a wide-spread negative-EV gate bug → max-spread fix (`f1393f7`). Run #2 confirmed the fix (28 trap rejections, 1 clean +EV win) + validated the 60s-BRTI-average settlement against real banked ticks (agrees with proxy). In-memory BRTI stream shipped (`8d30f8c`) → concurrent live true-settlement, no DuckDB lock. Settlement sources: proxy / Kalshi-result / live-BRTI-60s-avg. `--live` order placement is the only remaining build, gated behind a multi-event (30+-settled) paper session.)
-**Last commit:** `8d30f8c` — `feat(live): in-memory BRTI stream - concurrent live true-settlement`
-**Branch state:** 92 commits ahead of `origin/main`
+**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner → 2 WALL-CLOCK runs. Run #1 caught a wide-spread negative-EV gate bug → max-spread fix (`f1393f7`). Run #2 confirmed the fix (28 trap rejections, 1 clean +EV win) + validated the 60s-BRTI-average settlement against real banked ticks (agrees with proxy). In-memory BRTI stream shipped (`8d30f8c`) → concurrent live true-settlement, no DuckDB lock. Settlement sources: proxy / Kalshi-result / live-BRTI-60s-avg. **Overnight-run prep:** shipped `scripts/launch_overnight_paper.ps1` (detached launcher) + hardened the runner's poll loop so a transient API error logs+continues instead of crashing a multi-hour session — the 30+-settled run is now a one-command operator launch. `--live` order placement is the only remaining build, gated behind that paper session.)
+**Last commit:** `b4f32bb` — `docs(handoff): wall-clock run #2 - spread fix confirmed + BRTI validated`
+**Branch state:** 94 commits ahead of `origin/main`
 **Tests:** 1215 passing, ruff clean
 
 ## Wall-clock paper run #1 (2026-05-20 ~20:32-21:22 UTC) — loop verified + gate bug found
@@ -53,6 +53,25 @@ Result: 75 scans, 14,700 bin-evals, **5 entries, 1 settled (`B77550` SELL YES, W
 3. ✅ **In-memory BRTI stream shipped (`8d30f8c`).** `--settle-source brti` now streams BRTI in-process (rolling buffer → `brti_settlement_average`) instead of reading the DuckDB file — so it runs concurrently without losing the DuckDB writer lock to capture_brti. A live BRTI-settled run no longer needs capture_brti at all; capture_brti is now purely for banking the historical dataset / offline re-settlement.
 
 **Still ⚠️:** only 1 settled trade per run (need 30+ for a verdict). Both runs cut off before the *next* event's close, leaving entries open. The 30+-settled validation is a genuine **multi-hour operator run** (`--duration` ≥ several hours, ideally overnight, spanning ≥10 event closes).
+
+## Overnight paper-run launcher — the 30+-settled run (prepped 2026-05-20)
+
+The multi-hour session is now a **one-command operator launch**. From the repo root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\launch_overnight_paper.ps1
+```
+
+Defaults: **10 h**, `--settle-source brti` (self-streams the live 60s BRTI average Kalshi settles on — no DuckDB, no separate `capture_brti.py` needed), `--min-edge-cents 10`, `--poll-interval 30`, `--size 1`. Override e.g. `-DurationHours 14 -SettleSource proxy`.
+
+What it does:
+- Launches `scripts/paper_trade_b_prefix.py` **detached + hidden** via `Start-Process` so it survives the terminal closing (background-tracked tasks get reaped in the Claude shell — this is the supported way to run long).
+- Preflights `.env` + locates `uv`; writes timestamped logs under `data/paper_trades/overnight_<stamp>.{jsonl,console.log,err.log}` + a `.meta.json` (PID + paths).
+- Prints the **monitor** (`Get-Content -Wait`), **progress/PnL** (`analyze_paper_session.py --log <jsonl>`), and **stop** (`taskkill /PID <pid> /T /F`) commands.
+
+**Runner hardening for unattended runs (this prep):** the poll loop now wraps each scan/settle cycle so a transient API error (Kalshi 5xx, network blip) is logged + counted (`cycle errors:` in the summary) and retried next poll instead of crashing the session; the final settle pass is guarded so the end-of-run summary always prints. Verified end-to-end with a 7 s smoke: detached cleanly, scanned 196 live bins, exited with a full summary, `cycle errors: 0`.
+
+**Operator notes:** keep the machine awake (disable sleep) for the full window or run on an always-on VPS — sleep pauses the process and drops the BRTI stream. The run self-terminates cleanly at `--duration` (final settle pass + summary); `taskkill /T` is only for an early stop. Afterward, `analyze_paper_session.py` gives the verdict (needs ≥30 settled; "target 50+").
 
 ## Day 8 build phase — strategy implemented + validated (2026-05-20)
 

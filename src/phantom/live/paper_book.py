@@ -177,6 +177,10 @@ class _RunnerCounters:
     bins_seen: int = 0
     decisions: int = 0
     skips_by_reason: dict[str, int] = field(default_factory=dict)
+    # Transient scan/settle-cycle errors the loop caught and survived
+    # (network blips, API 5xx). Non-zero is fine for a long unattended
+    # run; a fast-climbing count signals a persistent problem.
+    cycle_errors: int = 0
 
     def add_skip(self, reason: str) -> None:
         self.skips_by_reason[reason] = self.skips_by_reason.get(reason, 0) + 1
