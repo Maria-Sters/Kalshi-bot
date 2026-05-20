@@ -26,10 +26,35 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8 operator validation run — backfilled May 18-20 (8,712 B-prefix bins / 28,303 trades), ran experiment + analyzer. Both BUY and SELL sides remain profitable AFTER fees AND after filtering out stale-quote artifacts (sec_to_close ≥ 300s, |edge| ≥ 5c). The model has real predictive signal; VERDICT: BUILD lightweight trading layer with the documented guards.)
-**Last commit:** `d4cdb73` — `docs(handoff): Day 8 close - validation pipeline complete, operator runs next`
-**Branch state:** 75 commits ahead of `origin/main`
-**Tests:** 1085 passing, ruff clean
+**Last touched:** 2026-05-20 (Day 8 operator validation → BUILD verdict, then built the trading strategy as code: b_prefix_alpha gate + sweep + BPrefixAlphaStrategy harness wrapper + loader recent_prices extension. End-to-end backtest passes. Sensitivity sweep says min_edge=10c is optimal. Walk-forward backfill hit Kalshi's ~3-day settled-markets retention wall — see "Walk-forward data constraint" below.)
+**Last commit:** `bd111e3` — `feat(backtest): loader populates recent_prices; E2E strategy test passes`
+**Branch state:** 82 commits ahead of `origin/main`
+**Tests:** 1141 passing, ruff clean
+
+## Day 8 build phase — strategy implemented + validated (2026-05-20)
+
+After the BUILD verdict, encoded the validated strategy as production code:
+
+| Commit | What |
+|---|---|
+| `fe1abbc` | `analyze_alpha_source.py` — fee-adjusted edge analysis + Wilson CIs + verdict heuristic. |
+| `bd0b6ab` | HANDOFF: 10-30 min BUY anomaly root cause (BTC mean-reversion ~15-20 min) + refined guards. |
+| `f1ffd21` | `b_prefix_alpha.py` gate (pure `evaluate_gate`) + `sweep_b_prefix.py` + 25 tests. |
+| `bea3a63` | HANDOFF: sensitivity sweep — **min_edge=10c is dominant** (cap-weighted PnL/$ +0.06 → +0.21). |
+| `c9e5e88` | `BPrefixAlphaStrategy` — Strategy-Protocol wrapper for the harness/live adapter. +23 tests. |
+| `bd111e3` | `kalshi_db` loader populates `external.recent_prices`; E2E backtest of the strategy passes. +6 tests. |
+
+**Trading layer is now code-complete for backtest.** The same `BPrefixAlphaStrategy` plugs into the live adapter (which already populates `recent_prices`). Remaining before live: paper-trading wrapper script + walk-forward (blocked — see below).
+
+### Walk-forward data constraint (IMPORTANT — discovered 2026-05-20)
+
+Attempted to extend the backfill to a 7-day window (`--start 2026-05-13`) for walk-forward validation. **Kalshi's settled-markets enumeration API only returns ~3 days of recent history.** Run on 2026-05-20 ~19:44 UTC, the earliest retrievable market close was **2026-05-17 23:00** (only 789 edge markets; the bulk is May 18-20). Markets older than ~3 days are NOT retrievable via `/markets?status=settled` + `/historical/trades`.
+
+**Implication:** retroactive walk-forward beyond ~3 days is impossible. The 2-day BUILD verdict CANNOT be extended backward. Walk-forward validation must **accumulate going forward**:
+  - Run `scripts/backfill_kxbtc.py --series KXBTC --start <today-2d> --end <today>` daily (cron or manual), appending to `data/kxbtc_bprefix.duckdb`. The progress table dedupes overlap. After ~2 weeks, the DB holds a 14-day rolling window.
+  - OR run `scripts/capture_orderbook.py` + `scripts/capture_brti.py` continuously to bank live data with real orderbook L2 (better than synthesized bid/ask).
+
+The walk-forward backfill run was also terminated mid-fetch (background-task cleanup), so the 789 May-17 edge markets have no trades banked. `data/kxbtc_bprefix.duckdb` currently holds the validated May 18-20 dataset (8,845 markets / 28,317 trades).
 
 ## OPERATOR VALIDATION RESULTS (2026-05-20)
 
@@ -204,10 +229,27 @@ Implication for v1 trading layer: **default GateConfig should set min_edge_cents
 
 ### What's next (engineering)
 
-1. **Extend backfill to 7-14 days** for walk-forward validation (`scripts/backfill_kxbtc.py --start 2026-05-13 --end 2026-05-20`). Same DB; the progress table will skip already-fetched chunks.
-2. **Replace synthetic bid/ask with orderbook L2** when running on bins that have orderbook captures. The loader already has the hook (`yes_bid_cents`/`yes_ask_cents` on `TickPoint`); needs a parallel loader that reads from the recorder Parquet instead of synthesizing from trades.
-3. **Build the live trading wrapper** — subscribes to active B-prefix bins, computes implied probability at each tick, filters by the gates above (with min_edge=10c per the sensitivity sweep), emits paper-trading log lines. Starts in paper mode; lifts to live after `N` paper-trade days match expected PnL.
-4. **Mean-reversion drift research (future)** — replace log-normal with Ornstein-Uhlenbeck or jump-diffusion; should recover positive signal in the 10-30 min BUY band that pure GBM misses.
+1. **Walk-forward via daily accumulation (NOT retroactive — see constraint above).** Run `scripts/backfill_kxbtc.py --series KXBTC --start <today-2d> --end <today> --db data/kxbtc_bprefix.duckdb` daily. After ~2 weeks the DB holds a 14-day rolling window; re-run `experiment_alpha_source.py` + `sweep_b_prefix.py` to confirm the May-18-20 signal holds out-of-sample. Operator-driven; consider a cron/scheduled task.
+2. **Build the live/paper-trading wrapper** — the highest-value remaining engineering. Subscribes the pool to active B-prefix bins (via `list_active_markets` + discovery loop, mirroring `capture_orderbook.py`), maintains rolling consensus spot + sigma, feeds each tick through `BPrefixAlphaStrategy` (min_edge=10c per the sweep), logs paper trades + running PnL. The Strategy class is done (`c9e5e88`); this is the runner around it. Start paper-only; lift to live order placement after N paper-days match backtest PnL.
+3. **Replace synthetic bid/ask with orderbook L2.** The loader synthesizes bid/ask as trade-price ±spread/2; real spreads are 2-4c wider. A parallel loader reading the recorder Parquet (`data/orderbook/`) would give true L2. Bumps backtest fidelity before scaling capital. Note: requires running `capture_orderbook.py` against B-prefix bins first (current captures are KXBTC15M only).
+4. **Mean-reversion drift research (future)** — replace log-normal with Ornstein-Uhlenbeck or jump-diffusion; should recover positive signal in the 10-30 min BUY band that pure GBM misses (currently gated out).
+
+### Day 8 deployable components (code-complete)
+
+| Component | File | Status |
+|---|---|---|
+| Range-bin probability math | `src/phantom/strategy/bin_probability.py` | ✅ tested |
+| Realized vol estimator | `src/phantom/signals/realized_vol.py` | ✅ tested |
+| Consensus klines series reader | `src/phantom/backtest/loaders/consensus_external.py` (`read_consensus_klines`) | ✅ tested |
+| Range-aware kalshi_db loader | `src/phantom/backtest/loaders/kalshi_db.py` (+`recent_prices`) | ✅ tested |
+| Alpha gate (pure fn) | `src/phantom/strategy/b_prefix_alpha.py` (`evaluate_gate`) | ✅ tested |
+| Strategy-Protocol wrapper | `src/phantom/strategy/b_prefix_alpha_strategy.py` | ✅ tested + E2E backtest |
+| Offline experiment runner | `scripts/experiment_alpha_source.py` | ✅ operator-run |
+| Fee-adjusted analyzer | `scripts/analyze_alpha_source.py` | ✅ operator-run |
+| Gate sweep CLI | `scripts/sweep_b_prefix.py` | ✅ operator-run |
+| BRTI live banker | `scripts/capture_brti.py` | ✅ tested (operator launch pending) |
+
+Missing for live: only the paper-trading runner (#2 above) that wires `BPrefixAlphaStrategy` to the live pool + consensus external feed.
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
