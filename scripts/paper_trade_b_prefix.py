@@ -45,6 +45,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import duckdb
 import httpx
 
 from phantom.auth import KalshiSigner
@@ -58,6 +59,12 @@ from phantom.kalshi.rest import KalshiREST
 from phantom.live.paper_book import PaperBook, PaperFill, _RunnerCounters
 from phantom.logging import configure_logging, get_logger
 from phantom.signals.realized_vol import realized_volatility
+from phantom.sources.brti_settlement import (
+    DEFAULT_MIN_TICKS as BRTI_DEFAULT_MIN_TICKS,
+)
+from phantom.sources.brti_settlement import (
+    brti_settlement_from_db,
+)
 from phantom.strategy.b_prefix_alpha import (
     GateConfig,
     GateDecision,
@@ -187,6 +194,22 @@ async def _kalshi_result(rest: KalshiREST, ticker: str) -> bool | None:
     return _parse_market_result(raw if isinstance(raw, dict) else {})
 
 
+def _open_brti_readonly(path: Path | None) -> duckdb.DuckDBPyConnection | None:
+    """Open the banked BRTI DuckDB read-only, or None if missing/locked.
+
+    Returns None (→ proxy fallback) when the file doesn't exist or can't
+    be opened — e.g., capture_brti.py holds it read-write in another
+    process (DuckDB single-writer). Best-effort, never raises.
+    """
+    if path is None or not path.is_file():
+        return None
+    try:
+        return duckdb.connect(str(path), read_only=True)
+    except Exception as exc:
+        log.warning("brti_db_open_failed", path=str(path), error=str(exc))
+        return None
+
+
 async def _resolve_outcome(
     rest: KalshiREST,
     client: BinanceHistoricalClient,
@@ -194,14 +217,19 @@ async def _resolve_outcome(
     *,
     settle_source: str,
     allow_proxy: bool,
+    brti_conn: duckdb.DuckDBPyConnection | None = None,
+    brti_min_ticks: int = BRTI_DEFAULT_MIN_TICKS,
 ) -> tuple[bool, str] | None:
     """Resolve (settled_yes, source_label) for a due position, or None if
     it can't be settled yet.
 
-    settle_source="kalshi": prefer the real finalized result; if not yet
-    finalized, fall back to the Binance proxy ONLY when `allow_proxy`
-    (the session-end final pass) — otherwise return None to retry next
-    cycle. settle_source="proxy": always use the Binance proxy.
+    settle_source semantics (each prefers its faithful source, falling
+    back to the Binance proxy only on the session-end final pass via
+    `allow_proxy`):
+      - "kalshi": Kalshi's finalized market result.
+      - "brti":   the simple 60s-average of banked BRTI ticks vs the
+                  bin's [floor, cap) — the same value Kalshi settles on.
+      - "proxy":  Binance 1m close at/before close (the default).
     """
     if settle_source == "kalshi":
         res = await _kalshi_result(rest, fill.ticker)
@@ -209,6 +237,15 @@ async def _resolve_outcome(
             return res, "kalshi"
         if not allow_proxy:
             return None  # leave open, retry next cycle
+    elif settle_source == "brti":
+        if brti_conn is not None:
+            avg = brti_settlement_from_db(
+                brti_conn, fill.close_ms, min_ticks=brti_min_ticks,
+            )
+            if avg is not None:
+                return (fill.floor_usd <= avg < fill.cap_usd), "brti"
+        if not allow_proxy:
+            return None  # window not banked yet → retry next cycle
     final_btc = await _final_btc_at(client, fill.close_ms)
     if final_btc is None:
         return None
@@ -340,54 +377,84 @@ async def _settle_due(
     book: PaperBook,
     *,
     settle_source: str,
+    brti_db_path: Path | None,
+    brti_min_ticks: int,
     grace_seconds: float,
     final_pass: bool,
     trade_log: Path | None,
 ) -> None:
     """Settle any open paper position whose close_ms + grace has passed.
 
-    In `kalshi` settle_source, positions whose market hasn't finalized
-    yet are left open and retried next cycle — UNLESS this is the
-    session-end `final_pass`, where they fall back to the Binance proxy
-    so nothing is left unsettled.
+    For the `kalshi` / `brti` sources, positions whose faithful value
+    isn't available yet (market not finalized / BRTI window not banked)
+    are left open and retried next cycle — UNLESS this is the session-end
+    `final_pass`, where they fall back to the Binance proxy so nothing
+    is left unsettled.
+
+    The BRTI DuckDB is opened read-only at most once per call (only when
+    there are due positions in `brti` mode), then closed — minimizing
+    lock contention with a concurrently-running capture_brti.py.
     """
     now_ms = int(time.time() * 1000)
     allow_proxy = (settle_source == "proxy") or final_pass
-    for fill in book.open_fills():
-        if now_ms < fill.close_ms + int(grace_seconds * 1000):
-            continue
-        outcome = await _resolve_outcome(
-            rest, client, fill,
-            settle_source=settle_source, allow_proxy=allow_proxy,
-        )
-        if outcome is None:
-            continue  # not settleable yet — retry next cycle
-        settled_yes, source = outcome
-        trade = book.settle(fill.ticker, settled_yes)
-        if trade is None:
-            continue
-        log.info(
-            "paper_settle",
-            ticker=fill.ticker, settled_yes=settled_yes, won=trade.won,
-            source=source, pnl_cents=round(trade.pnl_cents, 2),
-        )
-        print(
-            f"[PAPER SETTLE] {fill.ticker}  "
-            f"{'YES' if settled_yes else 'NO'} ({source})  "
-            f"{'WON' if trade.won else 'LOST'}  "
-            f"pnl={trade.pnl_cents:+.1f}c",
-            flush=True,
-        )
-        _append_jsonl(trade_log, {
-            "event": "settle",
-            "ticker": fill.ticker,
-            "settled_yes": settled_yes,
-            "won": trade.won,
-            "settle_source": source,
-            "pnl_cents": trade.pnl_cents,
-            "risk_cents": trade.risk_cents,
-            "fee_cents": trade.fee_cents,
-        })
+    grace_ms = int(grace_seconds * 1000)
+    due = [f for f in book.open_fills() if now_ms >= f.close_ms + grace_ms]
+    if not due:
+        return
+
+    brti_conn = (
+        _open_brti_readonly(brti_db_path) if settle_source == "brti" else None
+    )
+    try:
+        for fill in due:
+            outcome = await _resolve_outcome(
+                rest, client, fill,
+                settle_source=settle_source, allow_proxy=allow_proxy,
+                brti_conn=brti_conn, brti_min_ticks=brti_min_ticks,
+            )
+            if outcome is None:
+                continue  # not settleable yet — retry next cycle
+            settled_yes, source = outcome
+            _emit_settlement(book, fill, settled_yes, source, trade_log)
+    finally:
+        if brti_conn is not None:
+            brti_conn.close()
+
+
+def _emit_settlement(
+    book: PaperBook,
+    fill: PaperFill,
+    settled_yes: bool,
+    source: str,
+    trade_log: Path | None,
+) -> None:
+    """Settle one position in the book and log it. Shared by the loop +
+    final-pass settle paths."""
+    trade = book.settle(fill.ticker, settled_yes)
+    if trade is None:
+        return
+    log.info(
+        "paper_settle",
+        ticker=fill.ticker, settled_yes=settled_yes, won=trade.won,
+        source=source, pnl_cents=round(trade.pnl_cents, 2),
+    )
+    print(
+        f"[PAPER SETTLE] {fill.ticker}  "
+        f"{'YES' if settled_yes else 'NO'} ({source})  "
+        f"{'WON' if trade.won else 'LOST'}  "
+        f"pnl={trade.pnl_cents:+.1f}c",
+        flush=True,
+    )
+    _append_jsonl(trade_log, {
+        "event": "settle",
+        "ticker": fill.ticker,
+        "settled_yes": settled_yes,
+        "won": trade.won,
+        "settle_source": source,
+        "pnl_cents": trade.pnl_cents,
+        "risk_cents": trade.risk_cents,
+        "fee_cents": trade.fee_cents,
+    })
 
 
 def _fill_to_dict(fill: PaperFill) -> dict[str, object]:
@@ -459,6 +526,10 @@ async def run_paper(args: argparse.Namespace) -> int:
           f"duration={'infinite' if args.duration <= 0 else f'{args.duration}s'}  "
           f"settle={args.settle_source}",
           flush=True)
+    if args.settle_source == "brti" and not args.brti_db.is_file():
+        print(f"  WARNING: --settle-source brti but {args.brti_db} not found. "
+              f"Run capture_brti.py concurrently to bank BRTI ticks; until then "
+              f"settlements fall back to the Binance proxy.", flush=True)
     print("=" * 60, flush=True)
 
     settings = load()
@@ -481,6 +552,8 @@ async def run_paper(args: argparse.Namespace) -> int:
                 await _settle_due(
                     rest, binance, book,
                     settle_source=args.settle_source,
+                    brti_db_path=args.brti_db,
+                    brti_min_ticks=args.brti_min_ticks,
                     grace_seconds=args.settle_grace_seconds,
                     final_pass=False,
                     trade_log=args.trade_log,
@@ -490,11 +563,13 @@ async def run_paper(args: argparse.Namespace) -> int:
                 await asyncio.sleep(args.poll_interval)
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nInterrupted — settling what we can + summarizing.", flush=True)
-        # Final settle pass: proxy-fallback any still-unfinalized positions
+        # Final settle pass: proxy-fallback any still-unsettled positions
         # so the session ends with nothing left open.
         await _settle_due(
             rest, binance, book,
             settle_source=args.settle_source,
+            brti_db_path=args.brti_db,
+            brti_min_ticks=args.brti_min_ticks,
             grace_seconds=args.settle_grace_seconds,
             final_pass=True,
             trade_log=args.trade_log,
@@ -519,12 +594,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--settle-grace-seconds", type=float, default=120.0,
                    help="Wait this long past close_time before settling "
                         "(lets the settlement bar / finalization materialize).")
-    p.add_argument("--settle-source", choices=("proxy", "kalshi"), default="proxy",
+    p.add_argument("--settle-source", choices=("proxy", "kalshi", "brti"),
+                   default="proxy",
                    help="proxy (default): Binance 1m close vs floor/cap — "
                         "matches the backtest, apples-to-apples. kalshi: "
-                        "Kalshi's finalized market result (more live-faithful), "
-                        "falling back to proxy at session end for any market "
-                        "not yet finalized.")
+                        "Kalshi's finalized market result. brti: the simple "
+                        "60s-average of banked BRTI ticks (the exact value "
+                        "Kalshi settles on; requires capture_brti.py banking "
+                        "data/brti.duckdb). kalshi/brti fall back to proxy at "
+                        "session end when their value isn't available.")
+    p.add_argument("--brti-db", type=Path, default=Path("data/brti.duckdb"),
+                   help="Banked BRTI DuckDB for --settle-source brti "
+                        "(default data/brti.duckdb).")
+    p.add_argument("--brti-min-ticks", type=int, default=BRTI_DEFAULT_MIN_TICKS,
+                   help="Min BRTI ticks required in the 60s window to trust "
+                        f"the average (default {BRTI_DEFAULT_MIN_TICKS}).")
     p.add_argument("--trade-log", type=Path, default=None,
                    help="JSONL path for entries + settlements "
                         "(default data/paper_trades/<timestamp>.jsonl).")

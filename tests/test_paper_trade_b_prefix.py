@@ -174,10 +174,89 @@ def test_parse_args_settle_source_kalshi() -> None:
     assert args.settle_source == "kalshi"
 
 
+def test_parse_args_settle_source_brti() -> None:
+    args = ptbp._parse_args(["--settle-source", "brti"])
+    assert args.settle_source == "brti"
+    assert args.brti_db == Path("data/brti.duckdb")
+    assert args.brti_min_ticks == 30  # BRTI_DEFAULT_MIN_TICKS
+
+
+def test_parse_args_brti_overrides() -> None:
+    args = ptbp._parse_args([
+        "--settle-source", "brti",
+        "--brti-db", "/tmp/x.duckdb", "--brti-min-ticks", "45",
+    ])
+    assert str(args.brti_db) in ("/tmp/x.duckdb", "\\tmp\\x.duckdb")
+    assert args.brti_min_ticks == 45
+
+
 def test_parse_args_settle_source_rejects_invalid() -> None:
     import pytest
     with pytest.raises(SystemExit):
         ptbp._parse_args(["--settle-source", "bogus"])
+
+
+# -------------------- _resolve_outcome brti path --------------------
+
+
+def test_resolve_outcome_brti_settles_from_db() -> None:
+    """In brti mode, a banked 60s window resolves the bin directly."""
+    import asyncio
+
+    import duckdb
+
+    from phantom.live.paper_book import PaperFill
+
+    close_ms = 1_700_000_060_000
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE brti_ticks (time_ms BIGINT PRIMARY KEY, "
+        "value DOUBLE NOT NULL, received_at_ms BIGINT NOT NULL)"
+    )
+    # 60 ticks averaging 76958.22 in the final 60s → inside [76750, 76999.99).
+    conn.executemany(
+        "INSERT INTO brti_ticks VALUES (?, ?, ?)",
+        [(close_ms - i * 1000, 76_958.22, close_ms - i * 1000) for i in range(60)],
+    )
+    fill = PaperFill(
+        ticker="KXBTC-26MAY1917-B76875", gate_side="buy_yes", kalshi_side="yes",
+        entry_price_cents=20, count=1, edge_cents=15.0, implied_prob=0.4,
+        spot_usd=76_900.0, sigma_annualized=0.5, seconds_to_close=500.0,
+        floor_usd=76_750.0, cap_usd=76_999.99,
+        entered_at_ms=close_ms - 500_000, close_ms=close_ms,
+    )
+    # rest/client unused on the brti happy path → pass None.
+    outcome = asyncio.run(ptbp._resolve_outcome(
+        None, None, fill, settle_source="brti", allow_proxy=False,
+        brti_conn=conn, brti_min_ticks=30,
+    ))
+    conn.close()
+    assert outcome == (True, "brti")  # 76958.22 in bin → YES, source brti
+
+
+def test_resolve_outcome_brti_no_conn_no_proxy_returns_none() -> None:
+    """brti mode with no banked DB + not final pass → leave open (None)."""
+    import asyncio
+
+    from phantom.live.paper_book import PaperFill
+
+    fill = PaperFill(
+        ticker="X", gate_side="buy_yes", kalshi_side="yes",
+        entry_price_cents=20, count=1, edge_cents=15.0, implied_prob=0.4,
+        spot_usd=76_900.0, sigma_annualized=0.5, seconds_to_close=500.0,
+        floor_usd=76_750.0, cap_usd=76_999.99,
+        entered_at_ms=0, close_ms=1_700_000_060_000,
+    )
+    outcome = asyncio.run(ptbp._resolve_outcome(
+        None, None, fill, settle_source="brti", allow_proxy=False,
+        brti_conn=None, brti_min_ticks=30,
+    ))
+    assert outcome is None  # not settleable yet, retry next cycle
+
+
+def test_open_brti_readonly_missing_file_returns_none() -> None:
+    assert ptbp._open_brti_readonly(Path("does/not/exist.duckdb")) is None
+    assert ptbp._open_brti_readonly(None) is None
 
 
 # -------------------- _parse_market_result --------------------
