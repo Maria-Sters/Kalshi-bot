@@ -26,10 +26,10 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner (+analyzer, +`--settle-source kalshi|brti`) → **first WALL-CLOCK paper run, which caught a real wide-spread negative-EV gate bug** → max-spread fix. Settlement sources now: proxy / Kalshi-result / 60s-BRTI-average (all verified vs live API/rules). Full path operational; `--live` order placement is the only remaining build before real trading, gated behind a multi-event paper session.)
-**Last commit:** `f1393f7` — `fix(strategy): max-spread gate - reject illiquid wide-spread bins`
-**Branch state:** 90 commits ahead of `origin/main`
-**Tests:** 1214 passing, ruff clean
+**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner → 2 WALL-CLOCK runs. Run #1 caught a wide-spread negative-EV gate bug → max-spread fix (`f1393f7`). Run #2 confirmed the fix (28 trap rejections, 1 clean +EV win) + validated the 60s-BRTI-average settlement against real banked ticks (agrees with proxy). In-memory BRTI stream shipped (`8d30f8c`) → concurrent live true-settlement, no DuckDB lock. Settlement sources: proxy / Kalshi-result / live-BRTI-60s-avg. `--live` order placement is the only remaining build, gated behind a multi-event (30+-settled) paper session.)
+**Last commit:** `8d30f8c` — `feat(live): in-memory BRTI stream - concurrent live true-settlement`
+**Branch state:** 92 commits ahead of `origin/main`
+**Tests:** 1215 passing, ruff clean
 
 ## Wall-clock paper run #1 (2026-05-20 ~20:32-21:22 UTC) — loop verified + gate bug found
 
@@ -40,6 +40,19 @@ Result: 75 scans, 14,616 bin-evaluations, **4 paper entries, 1 settled** (`B7787
 **Two outcomes:**
 1. ✅ Full live loop verified end-to-end: discovery → gate → paper entry → settlement → PnL → JSONL → analyzer.
 2. 🐛 **Wide-spread negative-EV bug caught (fixed in `f1393f7`).** Two entries (`B77550` bid 5/ask 95, `B77750` bid 10/ask 90) were booked as SELL YES because `edge = implied − mid` saw a huge gap vs the meaningless ~50c mid — but the executable price was the 5-10c bid, making them negative-EV by the model's own probability (EV ≈ −9c each). The backtest never caught this: the `kalshi_db` loader synthesizes bid/ask at ±1c (2c spread), so 80-90c live spreads never appeared. **Fix: `GateConfig.max_spread_cents` (default 10) rejects illiquid bins; backtest sweep is byte-identical (zero spread_too_wide skips at 2c synthetic spreads).** This is the wall-clock run earning its keep — a real-money loser caught before any capital risked.
+
+## Wall-clock paper run #2 (2026-05-20 ~21:37-22:27 UTC) — spread fix confirmed + BRTI settlement validated
+
+`paper_trade_b_prefix.py --settle-source proxy` (fixed gate) **+ `capture_brti.py` banking concurrently to a separate file**.
+
+Result: 75 scans, 14,700 bin-evals, **5 entries, 1 settled (`B77550` SELL YES, WON +62.4c), 4 open** (23:00 event — the 50-min run ended before the 23:00 close). Skip histogram now includes **`spread_too_wide` 28** — the new gate rejecting the wide-spread traps run #1 booked.
+
+**Outcomes:**
+1. ✅ **Spread fix confirmed in production.** 28 illiquid bins rejected; all 5 booked entries had tight 2-10c spreads. Same `B77550` bin that was a bid-5/ask-95 trap far-from-spot in run #1 was, near close, a liquid bid-64/ask-72 (8c) legit +EV trade that **won +62.4c** (model 30% YES vs market mid 68% → SELL YES; settled NO).
+2. ✅ **BRTI 60s-average settlement validated against REAL banked data.** capture_brti banked 2,978 ticks (~1Hz) covering the 22:00 close. The true 60s-BRTI-average for `B77550` = **$77,442.58** (47 ticks in window) → resolves NO, **agreeing with the proxy** (which won the trade). The settlement path is now validated end-to-end on real data, not just synthetic tests.
+3. ✅ **In-memory BRTI stream shipped (`8d30f8c`).** `--settle-source brti` now streams BRTI in-process (rolling buffer → `brti_settlement_average`) instead of reading the DuckDB file — so it runs concurrently without losing the DuckDB writer lock to capture_brti. A live BRTI-settled run no longer needs capture_brti at all; capture_brti is now purely for banking the historical dataset / offline re-settlement.
+
+**Still ⚠️:** only 1 settled trade per run (need 30+ for a verdict). Both runs cut off before the *next* event's close, leaving entries open. The 30+-settled validation is a genuine **multi-hour operator run** (`--duration` ≥ several hours, ideally overnight, spanning ≥10 event closes).
 
 ## Day 8 build phase — strategy implemented + validated (2026-05-20)
 
@@ -261,9 +274,9 @@ Implication for v1 trading layer: **default GateConfig should set min_edge_cents
 | Fee-adjusted analyzer | `scripts/analyze_alpha_source.py` | ✅ operator-run |
 | Gate sweep CLI | `scripts/sweep_b_prefix.py` | ✅ operator-run |
 | BRTI live banker | `scripts/capture_brti.py` | ✅ tested (operator launch pending) |
-| BRTI 60s-avg settlement | `src/phantom/sources/brti_settlement.py` | ✅ tested (rules-verified) |
+| BRTI 60s-avg settlement | `src/phantom/sources/brti_settlement.py` | ✅ tested (rules-verified + real-data-validated) |
 | Paper-trade position book | `src/phantom/live/paper_book.py` (`PaperBook`) | ✅ tested |
-| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` (`--settle-source proxy|kalshi|brti`, `--max-spread-cents`) | ✅ tested + wall-clock-verified |
+| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` (`--settle-source proxy|kalshi|brti` [brti = in-process live stream], `--max-spread-cents`) | ✅ tested + 2 wall-clock runs |
 | Paper-session analyzer | `scripts/analyze_paper_session.py` | ✅ tested |
 
 **The full pipeline is operational end-to-end in PAPER mode and has survived a wall-clock run** (see "Wall-clock paper run #1" above) that caught + fixed a real wide-spread bug. Missing for REAL trading: only the `--live` order-placement flag, gated behind a multi-event paper session that confirms live PnL matches the backtest. Operator workflow: `paper_trade_b_prefix.py` (multi-hour, default proxy or `--settle-source brti` if `capture_brti.py` is banking concurrently) → `analyze_paper_session.py --log <jsonl>` → decide on `--live`.
