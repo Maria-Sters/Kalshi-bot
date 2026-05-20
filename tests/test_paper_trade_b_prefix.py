@@ -178,16 +178,15 @@ def test_parse_args_settle_source_kalshi() -> None:
 def test_parse_args_settle_source_brti() -> None:
     args = ptbp._parse_args(["--settle-source", "brti"])
     assert args.settle_source == "brti"
-    assert args.brti_db == Path("data/brti.duckdb")
     assert args.brti_min_ticks == 30  # BRTI_DEFAULT_MIN_TICKS
+    # No --brti-db: the runner streams BRTI in-process (no DuckDB).
+    assert not hasattr(args, "brti_db")
 
 
 def test_parse_args_brti_overrides() -> None:
     args = ptbp._parse_args([
-        "--settle-source", "brti",
-        "--brti-db", "/tmp/x.duckdb", "--brti-min-ticks", "45",
+        "--settle-source", "brti", "--brti-min-ticks", "45",
     ])
-    assert str(args.brti_db) in ("/tmp/x.duckdb", "\\tmp\\x.duckdb")
     assert args.brti_min_ticks == 45
 
 
@@ -197,28 +196,45 @@ def test_parse_args_settle_source_rejects_invalid() -> None:
         ptbp._parse_args(["--settle-source", "bogus"])
 
 
-# -------------------- _resolve_outcome brti path --------------------
+# -------------------- _BrtiBuffer --------------------
 
 
-def test_resolve_outcome_brti_settles_from_db() -> None:
-    """In brti mode, a banked 60s window resolves the bin directly."""
+def test_brti_buffer_add_and_recent() -> None:
+    buf = ptbp._BrtiBuffer()
+    buf.add(1_000, 77_000.0)
+    buf.add(2_000, 77_010.0)
+    assert len(buf) == 2
+    assert buf.recent() == [(1_000, 77_000.0), (2_000, 77_010.0)]
+
+
+def test_brti_buffer_prunes_old_ticks() -> None:
+    """Ticks older than max_age (relative to the newest) are dropped."""
+    buf = ptbp._BrtiBuffer(max_age_ms=60_000)  # keep 60s
+    base = 1_700_000_000_000
+    # Add ticks spanning 120s; only the last 60s should remain.
+    for i in range(120):
+        buf.add(base + i * 1000, 77_000.0 + i)
+    times = [t for t, _ in buf.recent()]
+    newest = times[-1]
+    assert all(t >= newest - 60_000 for t in times)
+    # Oldest retained tick is within 60s of newest.
+    assert times[0] >= newest - 60_000
+
+
+# -------------------- _resolve_outcome brti path (in-memory buffer) --------
+
+
+def test_resolve_outcome_brti_settles_from_buffer() -> None:
+    """In brti mode, the in-process buffer's 60s window resolves the bin."""
     import asyncio
-
-    import duckdb
 
     from phantom.live.paper_book import PaperFill
 
     close_ms = 1_700_000_060_000
-    conn = duckdb.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE brti_ticks (time_ms BIGINT PRIMARY KEY, "
-        "value DOUBLE NOT NULL, received_at_ms BIGINT NOT NULL)"
-    )
+    buf = ptbp._BrtiBuffer()
     # 60 ticks averaging 76958.22 in the final 60s → inside [76750, 76999.99).
-    conn.executemany(
-        "INSERT INTO brti_ticks VALUES (?, ?, ?)",
-        [(close_ms - i * 1000, 76_958.22, close_ms - i * 1000) for i in range(60)],
-    )
+    for i in range(60):
+        buf.add(close_ms - i * 1000, 76_958.22)
     fill = PaperFill(
         ticker="KXBTC-26MAY1917-B76875", gate_side="buy_yes", kalshi_side="yes",
         entry_price_cents=20, count=1, edge_cents=15.0, implied_prob=0.4,
@@ -229,14 +245,13 @@ def test_resolve_outcome_brti_settles_from_db() -> None:
     # rest/client unused on the brti happy path → pass None.
     outcome = asyncio.run(ptbp._resolve_outcome(
         None, None, fill, settle_source="brti", allow_proxy=False,
-        brti_conn=conn, brti_min_ticks=30,
+        brti_buffer=buf, brti_min_ticks=30,
     ))
-    conn.close()
     assert outcome == (True, "brti")  # 76958.22 in bin → YES, source brti
 
 
-def test_resolve_outcome_brti_no_conn_no_proxy_returns_none() -> None:
-    """brti mode with no banked DB + not final pass → leave open (None)."""
+def test_resolve_outcome_brti_empty_buffer_no_proxy_returns_none() -> None:
+    """brti mode with an empty buffer + not final pass → leave open (None)."""
     import asyncio
 
     from phantom.live.paper_book import PaperFill
@@ -250,14 +265,9 @@ def test_resolve_outcome_brti_no_conn_no_proxy_returns_none() -> None:
     )
     outcome = asyncio.run(ptbp._resolve_outcome(
         None, None, fill, settle_source="brti", allow_proxy=False,
-        brti_conn=None, brti_min_ticks=30,
+        brti_buffer=ptbp._BrtiBuffer(), brti_min_ticks=30,
     ))
-    assert outcome is None  # not settleable yet, retry next cycle
-
-
-def test_open_brti_readonly_missing_file_returns_none() -> None:
-    assert ptbp._open_brti_readonly(Path("does/not/exist.duckdb")) is None
-    assert ptbp._open_brti_readonly(None) is None
+    assert outcome is None  # buffer empty → not settleable yet, retry
 
 
 # -------------------- _parse_market_result --------------------
