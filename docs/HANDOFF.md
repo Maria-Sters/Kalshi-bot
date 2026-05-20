@@ -151,22 +151,40 @@ The (b)+(c) thesis is **validated** within the analyzed dataset:
 4. ⚠️ 10-30 min buy bucket fails — skip or investigate separately.
 5. ⚠️ Synthetic bid/ask (loader's ±spread/2) likely understates real-world slippage by 1-3c. Real PnL after live slippage will be smaller than analyzer numbers — but the signal should still translate to positive ROI on the larger buckets.
 
-### Build-phase guards (recommended for the trading layer)
+### 10-30 min BUY anomaly — root cause analysis (2026-05-20)
+
+Multi-axis stratification of the 1,429 BUY ticks in the 10-30 min window reveals the failure is structural, not noise:
+
+| Stratification | Finding |
+|---|---|
+| Sub-time buckets (10-15, 15-20, 20-25, 25-30 min) | Negative or neutral across ALL of them — not driven by one sub-bucket. |
+| Realized vol (σ quartiles) | **Low-σ ≤P25: delta -20%, PnL/$ -0.63. Mid-σ: +7-8% delta, +0.15 to +0.67. High-σ >P75: delta -3%, PnL/$ -0.51.** Model fails at BOTH vol extremes; only works at moderate vol. |
+| Implied probability | **0.5-0.7 implied: delta -22%, PnL/$ -0.53. >0.7 implied: delta -15%, PnL/$ -0.42.** Model systematically overshoots high-confidence predictions. |
+| Bin position | ATM bins delta -7%, OTM bins delta -7%, but near-ITM bins +5% (still positive). |
+| Comparison to 5-10 min control | Same implied 0.5-0.7 band: 10-30 min = **-22% delta**, 5-10 min = **+47% delta** (PnL/$ +1.01). |
+| Comparison to 30-60 min control | Same implied 0.5-0.7 band: 10-30 min = **-22% delta**, 30-60 min = **+24% delta** (PnL/$ +0.47). |
+
+**Likely root cause: BTC mean-reverts on ~15-20 min timescales.** The log-normal/GBM model assumes no drift correction beyond r-σ²/2; mid-horizon high-confidence predictions are systematically wrong because the mean-reversion adjustment is missing. The 5-10 min window is too short for mean-reversion to matter; the 30+ min window is long enough that mean-reverting drift dies out and the log-normal is approximately right again. The 10-30 min window is the worst-case zone where mean-reversion is in full effect but our model ignores it.
+
+**Implications for the trading layer:** Skip the 10-30 min window for BUY-YES at minimum. Possibly skip for SELL-YES too (its 10-30 min PnL/$ is +0.008 — marginal). Mean-reversion correction (e.g., Ornstein-Uhlenbeck-style drift instead of pure GBM) is a research item; for v1, the simpler guard is "skip the regime where the model breaks."
+
+### Build-phase guards (refined post-anomaly-investigation)
 
 1. **Edge gate:** |edge| ≥ 5c minimum (the 2-5c buckets are weak signal).
-2. **Time-to-close gate:** 300s minimum to avoid stale-quote regime; cap at 50 min to avoid mid-window 10-30 min noise.
-3. **Side preference:** SELL-YES has higher win rate (71%) — lower bankroll variance. BUY-YES has higher per-trade ROI but is lottery-shaped.
-4. **One-trade-per-bin discipline:** enter at first qualifying tick; don't compound model signals on the same bin.
-5. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
-6. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice.
-7. **Walk-forward validation:** the analyzed range is 2 days. Re-run on a 7-14 day backfill to confirm signal stability before scaling.
+2. **Time-to-close gate:** **5-10 min OR 30-60 min only**. Skip 10-30 min (mean-reversion regime where model fails). Skip <5 min (stale-quote regime).
+3. **Implied-prob gate:** trade only when 0.1 ≤ implied ≤ 0.5. The model overshoots in the high-implied band (>0.5) and underpredicts in the low-implied (<0.1) band, especially in mid-horizon. The 0.1-0.5 band is where we have positive signal across all time-to-close buckets.
+4. **Side preference:** SELL-YES has higher win rate (71%) and is positive at all time windows — preferred for v1. BUY-YES has higher per-trade ROI but is lottery-shaped and fails in the 10-30 min window.
+5. **One-trade-per-bin discipline:** enter at first qualifying tick; don't compound model signals on the same bin.
+6. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
+7. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice.
+8. **Walk-forward validation:** the analyzed range is 2 days. Re-run on a 7-14 day backfill to confirm signal stability before scaling.
 
 ### What's next (engineering)
 
 1. **Extend backfill to 7-14 days** for walk-forward validation (`scripts/backfill_kxbtc.py --start 2026-05-06 --end 2026-05-20`). Same DB; the progress table will skip already-fetched chunks.
 2. **Replace synthetic bid/ask with orderbook L2** when running on bins that have orderbook captures. The loader already has the hook (`yes_bid_cents`/`yes_ask_cents` on `TickPoint`); needs a parallel loader that reads from the recorder Parquet instead of synthesizing from trades.
 3. **Build the live trading wrapper** — subscribes to active B-prefix bins, computes implied probability at each tick, filters by the gates above, emits paper-trading orders. Starts in paper mode; lifts to live after `N` paper-trade days match expected PnL.
-4. **Investigate the 10-30 min BUY bucket failure** — possibly a regime where realized vol systematically underpredicts the next-30-min vol (e.g., during low-vol mean-reverting periods).
+4. **Mean-reversion drift research (future)** — replace log-normal with Ornstein-Uhlenbeck or jump-diffusion; should recover positive signal in the 10-30 min BUY band that pure GBM misses.
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
