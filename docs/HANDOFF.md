@@ -1,4 +1,4 @@
-# Handoff — Sprint 5 Day 8: alpha-source validation pipeline complete (range loader + offline runner + BRTI banker)
+# Handoff — Sprint 5 Day 8 close: ALPHA-SOURCE VALIDATED on banked B-prefix data — verdict: BUILD lightweight trading layer
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
@@ -26,10 +26,147 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-18 (Day 8 — all three next-session tasks shipped: range-aware loader, offline alpha-source experiment runner, BRTI banker. Validation now depends on operator-driven B-prefix backfill + experiment run against the banked CSV.)
-**Last commit:** `89d9992` — `feat(scripts): capture_brti.py - long-running BRTI tick banker (Day 8 Task 3)`
-**Branch state:** 74 commits ahead of `origin/main`
+**Last touched:** 2026-05-20 (Day 8 operator validation run — backfilled May 18-20 (8,712 B-prefix bins / 28,303 trades), ran experiment + analyzer. Both BUY and SELL sides remain profitable AFTER fees AND after filtering out stale-quote artifacts (sec_to_close ≥ 300s, |edge| ≥ 5c). The model has real predictive signal; VERDICT: BUILD lightweight trading layer with the documented guards.)
+**Last commit:** `d4cdb73` — `docs(handoff): Day 8 close - validation pipeline complete, operator runs next`
+**Branch state:** 75 commits ahead of `origin/main`
 **Tests:** 1085 passing, ruff clean
+
+## OPERATOR VALIDATION RESULTS (2026-05-20)
+
+Ran the full validation pipeline end-to-end. Findings below.
+
+### Data banked
+
+| Asset | Range | Rows | Notes |
+|---|---|---:|---|
+| Kalshi B-prefix | 2026-05-18 → 2026-05-20 | 8,712 bins / 28,303 trades | 650 bins traded ≥1 time |
+| Binance 1m | through 2026-05-19 23:53 | +1,387 → 260,827 total | |
+| Coinbase 1m | through 2026-05-20 00:00 | +7,198 → 25,516 total | |
+
+Backfill DB: `data/kxbtc_bprefix.duckdb`. Experiment CSV: `data/experiments/alpha_source_2026-05-18_2026-05-20.csv` (27,100 rows over 464 traded bins).
+
+### Headline calibration (raw, no fees yet)
+
+| Bucket | n | mean \|edge\| | mean implied | mean market mid | actual YES rate | model right? |
+|---|---:|---:|---:|---:|---:|:-:|
+| ≤-20c | 2,152 | 35.1c | 32.4% | 67.5% | 44.1% | ✅ |
+| (-20,-10] | 2,673 | 14.0c | 33.2% | 47.2% | 39.5% | ✅ |
+| (-10,-5] | 3,515 | 7.2c | 25.2% | 32.3% | 27.9% | ✅ |
+| (-5,-2] | 4,198 | 3.4c | 18.4% | 21.8% | 20.8% | ✅ (marginal) |
+| (-2,0) | 3,937 | 1.1c | 12.3% | 13.4% | 13.0% | noise |
+| [0,2) | 3,159 | 1.0c | 16.7% | 15.7% | 14.9% | noise (model wrong) |
+| [2,5) | 2,907 | 3.4c | 22.9% | 19.5% | 19.6% | ✅ (marginal) |
+| [5,10) | 2,259 | 7.1c | 29.8% | 22.7% | 28.6% | ✅ |
+| [10,20) | 1,437 | 13.8c | 41.5% | 27.7% | 34.4% | ✅ |
+| ≥20c | 863 | 37.0c | 63.0% | 26.0% | 44.7% | ✅ |
+
+**Signal is monotonic in both directions and statistically significant.** The model has real predictive power at |edge| ≥ 5c — the headline subset deltas with 95% Wilson CIs:
+
+- `edge ≥ +2c` (7,466 rows): actual YES = 28.07% vs market mid = 22.80% → **delta = +5.28%**, CI [27.07%, 29.10%]
+- `edge ≤ -2c` (12,619 rows): actual YES = 30.58% vs market mid = 37.77% → **delta = -7.19%**, CI [29.78%, 31.39%]
+
+The small-edge buckets (|edge| < 2c) are noise; the signal emerges at |edge| ≥ 5c and strengthens monotonically with edge magnitude.
+
+### Fee-adjusted PnL (raw, includes stale-quote artifacts)
+
+| Bucket | n | net edge (after half-spread + fee) | PnL/$ per trade |
+|---|---:|---:|---:|
+| (-10,-5] | 3,515 | -9.41c | -0.258 |
+| (-5,-2] | 4,198 | -5.40c | -0.193 |
+| (-2,0) | 3,937 | -2.72c | -0.417 |
+| [0,2) | 3,159 | -0.74c | -0.203 |
+| [2,5) | 2,907 | +1.54c | -0.099 |
+| **[5,10)** | **2,259** | **+5.14c** | **+0.441** |
+| **[10,20)** | **1,437** | **+11.69c** | **+0.494** |
+| **≥20c** | **863** | **+34.90c** | **+2.069** |
+
+The fee-adjusted edge crosses zero between +5c and +10c, then grows rapidly. The ≥20c bucket's +2.07 PnL/$ is dominated by stale-quote scenarios at the last seconds before close (deep ITM/OTM bins where the model is correct but the trade isn't realistically executable).
+
+### Realistic-strategy filter (sec_to_close ≥ 300s AND |edge| ≥ 5c)
+
+Excludes the last-five-minutes stale-quote noise.
+
+| Side | n (ticks) | mean \|edge\| | actual YES | delta | win rate | PnL/$ |
+|---|---:|---:|---:|---:|---:|---:|
+| BUY YES (edge ≥ +5c) | 3,180 | 10.92c | 29.72% | +4.72% | 29.7% | **+0.194** |
+| SELL YES (edge ≤ -5c) | 4,969 | 11.86c | 28.64% | -4.80% | 71.4% | **+0.081** |
+
+**Both sides remain profitable after the filter.** Buy side has lower win rate but higher per-trade ROI (lottery-style payoffs). Sell side has high win rate with smaller per-trade gains.
+
+#### Time-to-close stratification
+
+BUY-side (positive edge):
+
+| Window | n | delta (actual − mid) | PnL/$ |
+|---|---:|---:|---:|
+| 5-10 min | 956 | +11.2% | +0.211 |
+| 10-30 min | 1,429 | -2.0% | -0.081 ⚠️ |
+| 30-60 min | 795 | +9.0% | +0.667 |
+
+⚠️ **The 10-30 min buy bucket is the lone outlier where the model fails.** Either selection bias or a real model breakdown. Recommend skipping this window in production until investigated.
+
+SELL-side (negative edge):
+
+| Window | n | delta | PnL/$ |
+|---|---:|---:|---:|
+| 5-10 min | 1,606 | -9.4% | +0.174 |
+| 10-30 min | 2,182 | -0.8% | +0.008 |
+| 30-60 min | 1,181 | -5.9% | +0.091 |
+
+Sell side stays positive across all time windows.
+
+#### One-trade-per-bin (first tick meeting both filters)
+
+| Side | bins | wins | total PnL/$ | avg PnL/$ |
+|---|---:|---:|---:|---:|
+| BUY | 126 | 19 (15.1%) | +57.35 | +0.455 |
+| SELL | 192 | 164 (85.4%) | +43.59 | +0.227 |
+| **Combined** | **318** | — | **+100.94** | **+0.317** |
+
+Translation: across 318 bins where we'd have entered at the first qualifying tick, total expected PnL is $101 on $1 risk per trade — **+32% per trade on average over 2 days**.
+
+### Example opportunities (top 5 each side, peak edges)
+
+⚠️ These largest edges are mostly stale-quote artifacts at <30 sec to close — useful for validating the model's math but NOT realistically tradeable:
+
+Top BUY (edge ≥ +5c at peak):
+
+| ticker | bin | spot | mid | implied | edge | sec | settled |
+|---|---|---:|---:|---:|---:|---:|---|
+| KXBTC-26MAY1909-B76950 | 76,900-77,000 | 76,926 | 1.5c | 1.000 | +98.00c | 4 | YES ✅ |
+| KXBTC-26MAY1800-B76850 | 76,800-76,900 | 76,878 | 1.5c | 1.000 | +98.00c | 1 | NO ❌ |
+| KXBTC-26MAY1916-B76850 | 76,800-76,900 | 76,819 | 1.5c | 0.994 | +97.43c | 10 | YES ✅ |
+| KXBTC-26MAY1801-B76950 | 76,900-77,000 | 76,988 | 1.5c | 0.989 | +96.90c | 2 | YES ✅ |
+| KXBTC-26MAY1815-B76250 | 76,200-76,300 | 76,231 | 5.0c | 0.996 | +94.60c | 8 | YES ✅ |
+
+4/5 settled in our favor — but tradeable only at scale by a sub-second arb bot, which is outside our scope. The realistic-strategy backtest above explicitly filters these out.
+
+### Verdict: BUILD a lightweight trading layer
+
+The (b)+(c) thesis is **validated** within the analyzed dataset:
+
+1. ✅ Model edge predicts directionally correct outcomes (+5.28% / -7.19% deltas with tight CIs).
+2. ✅ Signal is robust to the time-to-close filter that removes stale-quote noise.
+3. ✅ Net PnL/$ is positive on both sides after Kalshi's fee schedule.
+4. ⚠️ 10-30 min buy bucket fails — skip or investigate separately.
+5. ⚠️ Synthetic bid/ask (loader's ±spread/2) likely understates real-world slippage by 1-3c. Real PnL after live slippage will be smaller than analyzer numbers — but the signal should still translate to positive ROI on the larger buckets.
+
+### Build-phase guards (recommended for the trading layer)
+
+1. **Edge gate:** |edge| ≥ 5c minimum (the 2-5c buckets are weak signal).
+2. **Time-to-close gate:** 300s minimum to avoid stale-quote regime; cap at 50 min to avoid mid-window 10-30 min noise.
+3. **Side preference:** SELL-YES has higher win rate (71%) — lower bankroll variance. BUY-YES has higher per-trade ROI but is lottery-shaped.
+4. **One-trade-per-bin discipline:** enter at first qualifying tick; don't compound model signals on the same bin.
+5. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
+6. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice.
+7. **Walk-forward validation:** the analyzed range is 2 days. Re-run on a 7-14 day backfill to confirm signal stability before scaling.
+
+### What's next (engineering)
+
+1. **Extend backfill to 7-14 days** for walk-forward validation (`scripts/backfill_kxbtc.py --start 2026-05-06 --end 2026-05-20`). Same DB; the progress table will skip already-fetched chunks.
+2. **Replace synthetic bid/ask with orderbook L2** when running on bins that have orderbook captures. The loader already has the hook (`yes_bid_cents`/`yes_ask_cents` on `TickPoint`); needs a parallel loader that reads from the recorder Parquet instead of synthesizing from trades.
+3. **Build the live trading wrapper** — subscribes to active B-prefix bins, computes implied probability at each tick, filters by the gates above, emits paper-trading orders. Starts in paper mode; lifts to live after `N` paper-trade days match expected PnL.
+4. **Investigate the 10-30 min BUY bucket failure** — possibly a regime where realized vol systematically underpredicts the next-30-min vol (e.g., during low-vol mean-reverting periods).
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
