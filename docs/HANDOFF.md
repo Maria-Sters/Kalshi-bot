@@ -26,10 +26,10 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8 operator validation → BUILD verdict → trading strategy as code → **PAPER-TRADING RUNNER shipped + live-smoke-verified**. The full path is now operational: `scripts/paper_trade_b_prefix.py` polls live B-prefix bins, runs the gate, books paper trades, scores PnL on settlement. Smoke run saw 194 live bins, gates filtering correctly. Only `--live` order placement remains before real trading.)
-**Last commit:** `cfc8a21` — `feat(live): paper-trading runner for the B-prefix alpha strategy`
-**Branch state:** 84 commits ahead of `origin/main`
-**Tests:** 1169 passing, ruff clean
+**Last touched:** 2026-05-20 (Day 8 operator validation → BUILD verdict → trading strategy as code → PAPER-TRADING RUNNER (+ session analyzer + `--settle-source kalshi`), all live-smoke-verified. Full path operational: `paper_trade_b_prefix.py` polls live B-prefix bins → gate → paper trades → settle (Binance proxy OR Kalshi result) → `analyze_paper_session.py` compares realized PnL to backtest. Only `--live` order placement remains before real trading.)
+**Last commit:** `c8d5737` — `feat(live): --settle-source kalshi for the paper runner (real result vs proxy)`
+**Branch state:** 87 commits ahead of `origin/main`
+**Tests:** 1192 passing, ruff clean
 
 ## Day 8 build phase — strategy implemented + validated (2026-05-20)
 
@@ -233,7 +233,7 @@ Implication for v1 trading layer: **default GateConfig should set min_edge_cents
 2. **Walk-forward via daily accumulation (NOT retroactive — see constraint above).** Run `scripts/backfill_kxbtc.py --series KXBTC --start <today-2d> --end <today> --db data/kxbtc_bprefix.duckdb` daily. After ~2 weeks the DB holds a 14-day rolling window; re-run `experiment_alpha_source.py` + `sweep_b_prefix.py` to confirm the signal holds out-of-sample. Complements the paper session (#1).
 3. **`--live` order placement** (only after paper PnL matches backtest over N sessions). Add a `--live` flag to `paper_trade_b_prefix.py` that calls `rest.place_order` behind a balance check + per-session loss cap + the existing `RiskValidator`. Currently the runner NEVER places orders (paper-only by construction).
 4. **Replace synthetic bid/ask with orderbook L2** (backtest fidelity). The loader synthesizes bid/ask as trade-price ±spread/2; real spreads are 2-4c wider. A parallel loader reading the recorder Parquet (`data/orderbook/`) would give true L2. Requires running `capture_orderbook.py` against B-prefix bins first (current captures are KXBTC15M only). NOTE: the live paper runner already uses REAL orderbook quotes — this item is only about backtest fidelity.
-5. **Settle on actual Kalshi result, not the Binance proxy.** The paper runner settles via the Binance 1m close vs floor/cap (matches the backtest), but Kalshi settles on the BRTI 60s average — these can disagree near a bin boundary. Once `capture_brti.py` has banked enough BRTI history, settle on the true 60s-BRTI-average; or query Kalshi's `result` field post-close.
+5. **(DONE for paper) Kalshi-result settlement** — `paper_trade_b_prefix.py --settle-source kalshi` (`c8d5737`) settles on Kalshi's finalized `result` (verified API shape), falling back to the Binance proxy at session end. Default stays `proxy` for apples-to-apples backtest comparison. Remaining future refinement: settle on the true BRTI 60s-average once `capture_brti.py` has banked enough history (the Binance proxy can disagree near a bin boundary).
 6. **Mean-reversion drift research (future)** — replace log-normal with Ornstein-Uhlenbeck or jump-diffusion; should recover positive signal in the 10-30 min BUY band that pure GBM misses (currently gated out).
 
 ### Day 8 deployable components (code-complete)
@@ -251,9 +251,10 @@ Implication for v1 trading layer: **default GateConfig should set min_edge_cents
 | Gate sweep CLI | `scripts/sweep_b_prefix.py` | ✅ operator-run |
 | BRTI live banker | `scripts/capture_brti.py` | ✅ tested (operator launch pending) |
 | Paper-trade position book | `src/phantom/live/paper_book.py` (`PaperBook`) | ✅ tested |
-| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` | ✅ tested + live-smoke-verified |
+| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` (`--settle-source proxy|kalshi`) | ✅ tested + live-smoke-verified |
+| Paper-session analyzer | `scripts/analyze_paper_session.py` | ✅ tested |
 
-**The full pipeline is operational end-to-end in PAPER mode.** Smoke run (2026-05-20 ~20:00 UTC): 194 live B-prefix bins discovered, gates filtering correctly (156 illiquid → missing_bid_ask, 33 too-far-out → sec_to_close_above_max, 3 edge_too_small, 2 implied_too_low), 0 entries that instant (active event was >60 min out). Missing for REAL trading: only the `--live` order-placement flag (#3 above), to be added after a paper session confirms live PnL matches the backtest.
+**The full pipeline is operational end-to-end in PAPER mode.** Smoke runs (2026-05-20 ~20:00-20:23 UTC): 194 live B-prefix bins discovered, gates filtering correctly; one scan instant booked a real paper entry (B77375 sell-yes, edge -10.4c, 37 min to close) once the 21:00 event's bins entered the 30-60 min window. Missing for REAL trading: only the `--live` order-placement flag (#3 above), to be added after a paper session confirms live PnL matches the backtest. Operator workflow: `paper_trade_b_prefix.py` (multi-hour) → `analyze_paper_session.py --log <jsonl>` → decide on `--live`.
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
