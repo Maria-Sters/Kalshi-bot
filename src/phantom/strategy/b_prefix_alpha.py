@@ -50,12 +50,23 @@ class GateConfig:
     sec_to_close_long_hi: float = 3600.0
     implied_prob_lo: float = 0.1
     implied_prob_hi: float = 0.5
+    # Max yes_ask - yes_bid spread (cents). On illiquid far-from-spot bins
+    # the quote can be e.g. bid 5 / ask 95, making the mid (50) meaningless
+    # and the executable price terrible — the gate's edge-vs-mid then fires
+    # negative-EV trades (Day 8 wall-clock paper finding). Reject bins whose
+    # spread exceeds this cap. The backtest's synthesized 2c spreads all
+    # pass, so this only removes live illiquid bins the backtest never had.
+    max_spread_cents: int = 10
     drift: float = 0.0  # passed through to bin_implied_probability
 
     def __post_init__(self) -> None:
         if self.min_edge_cents <= 0:
             raise ValueError(
                 f"min_edge_cents must be > 0, got {self.min_edge_cents}"
+            )
+        if self.max_spread_cents < 1:
+            raise ValueError(
+                f"max_spread_cents must be >= 1, got {self.max_spread_cents}"
             )
         if not 0.0 <= self.implied_prob_lo <= self.implied_prob_hi <= 1.0:
             raise ValueError(
@@ -80,6 +91,7 @@ DEFAULT_GATE_CONFIG = GateConfig()
 # many ticks fail each gate to spot tuning opportunities).
 SKIP_REASONS = (
     "missing_bid_ask",
+    "spread_too_wide",
     "edge_too_small",
     "sec_to_close_below_min",
     "sec_to_close_in_dead_zone",
@@ -152,6 +164,13 @@ def evaluate_gate(
         return GateSkip(reason="degenerate_bin")
     if spot_usd <= 0 or sigma_annualized <= 0:
         return GateSkip(reason="degenerate_market_state")
+
+    # Spread gate (Day 8 wall-clock finding). An illiquid bin quoted
+    # e.g. bid 5 / ask 95 has a meaningless mid (50) and a terrible
+    # executable price; the edge-vs-mid would otherwise fire a
+    # negative-EV trade. Reject when the spread exceeds the cap.
+    if yes_ask_cents - yes_bid_cents > config.max_spread_cents:
+        return GateSkip(reason="spread_too_wide")
 
     # Time-to-close gate. We trade in EITHER the 5-10 min OR 30-60 min
     # band; skip everything else (mean-reversion zone + stale-quote zone).

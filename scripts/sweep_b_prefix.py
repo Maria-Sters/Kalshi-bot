@@ -224,6 +224,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--sec-to-close-long-hi", type=float, default=3600.0)
     p.add_argument("--implied-prob-lo", type=float, default=0.1)
     p.add_argument("--implied-prob-hi", type=float, default=0.5)
+    p.add_argument("--max-spread-cents", type=int, default=10,
+                   help="Reject bins with ask-bid spread above this "
+                        "(default 10; backtest synthetic spreads are 2c "
+                        "so this is a no-op on backtest CSVs).")
     return p.parse_args(argv)
 
 
@@ -240,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         sec_to_close_long_hi=args.sec_to_close_long_hi,
         implied_prob_lo=args.implied_prob_lo,
         implied_prob_hi=args.implied_prob_hi,
+        max_spread_cents=args.max_spread_cents,
     )
     trades, skip_counts = _replay(args.csv, config)
     _print_report(trades, skip_counts, config)

@@ -126,6 +126,32 @@ def test_sell_bid_at_floor_skips() -> None:
 # -------------------- edge magnitude gate --------------------
 
 
+def test_wide_spread_skips() -> None:
+    """Day 8 wall-clock finding: an illiquid bin (bid 5 / ask 95) is
+    rejected by the spread gate before the meaningless mid can fire a
+    negative-EV trade."""
+    result = evaluate_gate(**_good_inputs(yes_bid_cents=5, yes_ask_cents=95))
+    assert isinstance(result, GateSkip)
+    assert result.reason == "spread_too_wide"
+
+
+def test_spread_exactly_at_cap_passes() -> None:
+    """A spread equal to the cap is allowed (only > cap is rejected)."""
+    # bid 20, ask 30 → spread 10 == default cap. Should NOT skip on spread.
+    result = evaluate_gate(**_good_inputs(yes_bid_cents=20, yes_ask_cents=30))
+    if isinstance(result, GateSkip):
+        assert result.reason != "spread_too_wide"
+
+
+def test_custom_max_spread_rejects_tighter() -> None:
+    """A stricter max_spread rejects a spread the default would allow."""
+    cfg = GateConfig(max_spread_cents=2)
+    # Default inputs have bid 20 / ask 24 → spread 4 > 2 → reject.
+    result = evaluate_gate(**_good_inputs(), config=cfg)
+    assert isinstance(result, GateSkip)
+    assert result.reason == "spread_too_wide"
+
+
 def test_small_edge_skips() -> None:
     """When orderbook closely matches model prediction, |edge| < min."""
     # Construct: mid ≈ implied so edge ≈ 0. Bin centered on spot, very
@@ -292,6 +318,11 @@ def test_gate_config_rejects_inverted_short_window() -> None:
         )
 
 
+def test_gate_config_rejects_invalid_max_spread() -> None:
+    with pytest.raises(ValueError, match="max_spread_cents"):
+        GateConfig(max_spread_cents=0)
+
+
 # -------------------- DEFAULT_GATE_CONFIG --------------------
 
 
@@ -305,6 +336,7 @@ def test_default_config_matches_handoff_guards() -> None:
     assert cfg.sec_to_close_long_hi == 3600.0
     assert cfg.implied_prob_lo == 0.1
     assert cfg.implied_prob_hi == 0.5
+    assert cfg.max_spread_cents == 10
 
 
 # -------------------- Skip reason coverage --------------------

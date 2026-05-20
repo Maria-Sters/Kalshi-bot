@@ -149,6 +149,7 @@ def test_parse_args_defaults_match_sweep_optimum() -> None:
     assert args.min_edge_cents == 10.0   # sensitivity-sweep optimum
     assert args.implied_prob_lo == 0.1
     assert args.implied_prob_hi == 0.5
+    assert args.max_spread_cents == 10   # wide-spread guard (Day 8 finding)
     assert args.duration == 0.0
     assert args.poll_interval == 30.0
 

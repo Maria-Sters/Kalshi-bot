@@ -512,6 +512,7 @@ async def run_paper(args: argparse.Namespace) -> int:
         min_edge_cents=args.min_edge_cents,
         implied_prob_lo=args.implied_prob_lo,
         implied_prob_hi=args.implied_prob_hi,
+        max_spread_cents=args.max_spread_cents,
     )
     book = PaperBook()
     counters = _RunnerCounters()
@@ -588,6 +589,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Edge gate (default 10c per the sensitivity sweep).")
     p.add_argument("--implied-prob-lo", type=float, default=0.1)
     p.add_argument("--implied-prob-hi", type=float, default=0.5)
+    p.add_argument("--max-spread-cents", type=int, default=10,
+                   help="Reject illiquid bins with ask-bid spread above this "
+                        "(default 10). Guards against the wide-spread "
+                        "negative-EV trap found in the Day 8 wall-clock run.")
     p.add_argument("--size", type=int, default=1, help="Contracts per paper entry.")
     p.add_argument("--vol-lookback-minutes", type=int, default=30)
     p.add_argument("--min-vol-samples", type=int, default=10)
