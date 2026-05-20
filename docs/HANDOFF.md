@@ -26,10 +26,20 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8 operator validation → BUILD verdict → trading strategy as code → PAPER-TRADING RUNNER (+ session analyzer + `--settle-source kalshi`), all live-smoke-verified. Full path operational: `paper_trade_b_prefix.py` polls live B-prefix bins → gate → paper trades → settle (Binance proxy OR Kalshi result) → `analyze_paper_session.py` compares realized PnL to backtest. Only `--live` order placement remains before real trading.)
-**Last commit:** `c8d5737` — `feat(live): --settle-source kalshi for the paper runner (real result vs proxy)`
-**Branch state:** 87 commits ahead of `origin/main`
-**Tests:** 1192 passing, ruff clean
+**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner (+analyzer, +`--settle-source kalshi|brti`) → **first WALL-CLOCK paper run, which caught a real wide-spread negative-EV gate bug** → max-spread fix. Settlement sources now: proxy / Kalshi-result / 60s-BRTI-average (all verified vs live API/rules). Full path operational; `--live` order placement is the only remaining build before real trading, gated behind a multi-event paper session.)
+**Last commit:** `f1393f7` — `fix(strategy): max-spread gate - reject illiquid wide-spread bins`
+**Branch state:** 90 commits ahead of `origin/main`
+**Tests:** 1214 passing, ruff clean
+
+## Wall-clock paper run #1 (2026-05-20 ~20:32-21:22 UTC) — loop verified + gate bug found
+
+First live paper session via `scripts/paper_trade_b_prefix.py --duration 3000 --settle-source proxy` (detached process; background-tracked tasks get reaped here so it was launched with `Start-Process`).
+
+Result: 75 scans, 14,616 bin-evaluations, **4 paper entries, 1 settled** (`B77875` BUY YES, lost −8.5c), 3 open (later-closing event). Skip histogram: `missing_bid_ask` 12,498 (85%, illiquid bins), `sec_to_close_above_max` 1,848, dead-zone 83, `edge_too_small` 45, `implied_too_low` 33. Analyzer correctly flagged "1 settled — too few to conclude" (need 30+).
+
+**Two outcomes:**
+1. ✅ Full live loop verified end-to-end: discovery → gate → paper entry → settlement → PnL → JSONL → analyzer.
+2. 🐛 **Wide-spread negative-EV bug caught (fixed in `f1393f7`).** Two entries (`B77550` bid 5/ask 95, `B77750` bid 10/ask 90) were booked as SELL YES because `edge = implied − mid` saw a huge gap vs the meaningless ~50c mid — but the executable price was the 5-10c bid, making them negative-EV by the model's own probability (EV ≈ −9c each). The backtest never caught this: the `kalshi_db` loader synthesizes bid/ask at ±1c (2c spread), so 80-90c live spreads never appeared. **Fix: `GateConfig.max_spread_cents` (default 10) rejects illiquid bins; backtest sweep is byte-identical (zero spread_too_wide skips at 2c synthetic spreads).** This is the wall-clock run earning its keep — a real-money loser caught before any capital risked.
 
 ## Day 8 build phase — strategy implemented + validated (2026-05-20)
 
@@ -200,9 +210,10 @@ Multi-axis stratification of the 1,429 BUY ticks in the 10-30 min window reveals
 3. **Implied-prob gate:** trade only when 0.1 ≤ implied ≤ 0.5. The model overshoots in the high-implied band (>0.5) and underpredicts in the low-implied (<0.1) band, especially in mid-horizon. The 0.1-0.5 band is where we have positive signal across all time-to-close buckets.
 4. **Side preference:** SELL-YES has higher win rate (71-78%) and is positive at all time windows — preferred for v1. BUY-YES has higher per-trade ROI but is lottery-shaped and fails in the 10-30 min window.
 5. **One-trade-per-bin discipline:** enter at first qualifying tick; don't compound model signals on the same bin.
-6. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
-7. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice.
-8. **Walk-forward validation:** the analyzed range is 2 days. Re-run on a 7-14 day backfill to confirm signal stability before scaling.
+6. **Max-spread gate (Day 8 wall-clock fix, `f1393f7`):** reject bins with `ask − bid` > `max_spread_cents` (default 10). On illiquid far-from-spot bins the quote is bid 5/ask 95, the mid is meaningless, and the edge-vs-mid fires negative-EV trades. The backtest never saw this (synthetic 2c spreads). Confirmed: the gate is a no-op on the backtest sweep but rejects the live wide-spread traps.
+7. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
+8. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice. NOTE: the live paper runner already uses real quotes — this is backtest-fidelity only.
+9. **Walk-forward validation:** the analyzed range is 2 days. Accumulate forward (the ~3-day API retention blocks retroactive walk-forward) and/or run multi-event paper sessions.
 
 ### Sensitivity sweep — gate config robustness (2026-05-20)
 
@@ -244,17 +255,18 @@ Implication for v1 trading layer: **default GateConfig should set min_edge_cents
 | Realized vol estimator | `src/phantom/signals/realized_vol.py` | ✅ tested |
 | Consensus klines series reader | `src/phantom/backtest/loaders/consensus_external.py` (`read_consensus_klines`) | ✅ tested |
 | Range-aware kalshi_db loader | `src/phantom/backtest/loaders/kalshi_db.py` (+`recent_prices`) | ✅ tested |
-| Alpha gate (pure fn) | `src/phantom/strategy/b_prefix_alpha.py` (`evaluate_gate`) | ✅ tested |
+| Alpha gate (pure fn) | `src/phantom/strategy/b_prefix_alpha.py` (`evaluate_gate`, +max-spread gate) | ✅ tested |
 | Strategy-Protocol wrapper | `src/phantom/strategy/b_prefix_alpha_strategy.py` | ✅ tested + E2E backtest |
 | Offline experiment runner | `scripts/experiment_alpha_source.py` | ✅ operator-run |
 | Fee-adjusted analyzer | `scripts/analyze_alpha_source.py` | ✅ operator-run |
 | Gate sweep CLI | `scripts/sweep_b_prefix.py` | ✅ operator-run |
 | BRTI live banker | `scripts/capture_brti.py` | ✅ tested (operator launch pending) |
+| BRTI 60s-avg settlement | `src/phantom/sources/brti_settlement.py` | ✅ tested (rules-verified) |
 | Paper-trade position book | `src/phantom/live/paper_book.py` (`PaperBook`) | ✅ tested |
-| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` (`--settle-source proxy|kalshi`) | ✅ tested + live-smoke-verified |
+| **Live PAPER-trading runner** | `scripts/paper_trade_b_prefix.py` (`--settle-source proxy|kalshi|brti`, `--max-spread-cents`) | ✅ tested + wall-clock-verified |
 | Paper-session analyzer | `scripts/analyze_paper_session.py` | ✅ tested |
 
-**The full pipeline is operational end-to-end in PAPER mode.** Smoke runs (2026-05-20 ~20:00-20:23 UTC): 194 live B-prefix bins discovered, gates filtering correctly; one scan instant booked a real paper entry (B77375 sell-yes, edge -10.4c, 37 min to close) once the 21:00 event's bins entered the 30-60 min window. Missing for REAL trading: only the `--live` order-placement flag (#3 above), to be added after a paper session confirms live PnL matches the backtest. Operator workflow: `paper_trade_b_prefix.py` (multi-hour) → `analyze_paper_session.py --log <jsonl>` → decide on `--live`.
+**The full pipeline is operational end-to-end in PAPER mode and has survived a wall-clock run** (see "Wall-clock paper run #1" above) that caught + fixed a real wide-spread bug. Missing for REAL trading: only the `--live` order-placement flag, gated behind a multi-event paper session that confirms live PnL matches the backtest. Operator workflow: `paper_trade_b_prefix.py` (multi-hour, default proxy or `--settle-source brti` if `capture_brti.py` is banking concurrently) → `analyze_paper_session.py --log <jsonl>` → decide on `--live`.
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
 
