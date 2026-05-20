@@ -170,20 +170,43 @@ Multi-axis stratification of the 1,429 BUY ticks in the 10-30 min window reveals
 
 ### Build-phase guards (refined post-anomaly-investigation)
 
-1. **Edge gate:** |edge| ≥ 5c minimum (the 2-5c buckets are weak signal).
+1. **Edge gate:** |edge| ≥ **10c** minimum (see sensitivity table below; raising from 5c to 10c triples capital-weighted PnL/$ from +0.06 to +0.21).
 2. **Time-to-close gate:** **5-10 min OR 30-60 min only**. Skip 10-30 min (mean-reversion regime where model fails). Skip <5 min (stale-quote regime).
 3. **Implied-prob gate:** trade only when 0.1 ≤ implied ≤ 0.5. The model overshoots in the high-implied band (>0.5) and underpredicts in the low-implied (<0.1) band, especially in mid-horizon. The 0.1-0.5 band is where we have positive signal across all time-to-close buckets.
-4. **Side preference:** SELL-YES has higher win rate (71%) and is positive at all time windows — preferred for v1. BUY-YES has higher per-trade ROI but is lottery-shaped and fails in the 10-30 min window.
+4. **Side preference:** SELL-YES has higher win rate (71-78%) and is positive at all time windows — preferred for v1. BUY-YES has higher per-trade ROI but is lottery-shaped and fails in the 10-30 min window.
 5. **One-trade-per-bin discipline:** enter at first qualifying tick; don't compound model signals on the same bin.
 6. **Position sizing:** start with $1-5 per trade to validate live vs backtest; scale only after 100+ live trades show correspondence.
 7. **Real orderbook bid/ask:** before live trading, replace the loader's synthesized bid/ask with actual orderbook L2 from the recorder. Synthetic ±1c around trade price likely understates spread by 2-4c in practice.
 8. **Walk-forward validation:** the analyzed range is 2 days. Re-run on a 7-14 day backfill to confirm signal stability before scaling.
 
+### Sensitivity sweep — gate config robustness (2026-05-20)
+
+Re-ran `scripts/sweep_b_prefix.py` with 6 config variants against the same May 18-20 CSV (`f1ffd21`). Headline:
+
+| Variant | n trades | Mean PnL/$ per trade | Cap-weighted PnL/$ |
+|---|---:|---:|---:|
+| default (5c, [0.1,0.5], skip 10-30) | 211 | +0.247 | +0.060 |
+| min_edge=3c | 255 | +0.058 | +0.000 |
+| min_edge=8c | 165 | +0.711 | +0.185 |
+| **min_edge=10c (RECOMMENDED)** | **128** | **+0.629** | **+0.209** |
+| wider implied [0.05, 0.6] | 250 | +0.177 | +0.066 |
+| include 10-30 min (no skip) | 252 | +0.268 | +0.050 |
+
+**Findings:**
+
+- **Raising min_edge from 5c to 10c is the highest-leverage refinement.** Capital-weighted PnL/$ jumps from +0.060 to +0.209 (3.5x). Trade count drops from 211 to 128 (-39%) but per-trade ROI more than compensates. The 5-10c band is mostly model noise; only 10c+ edges are robust.
+- **3c is too permissive** — signal collapses to zero (cap-weighted +0.000). The 2-5c buckets in the original calibration were already flagged as noise; this confirms.
+- **Including 10-30 min hurts capital-weighted PnL/$** (-17% vs default) — the original skip is validated.
+- **Wider implied band is roughly neutral** — slight gain in trade count without material PnL improvement. Default range is fine.
+- **min_edge=8c is a close second** to 10c. Could be the right choice if trade frequency matters more than per-trade ROI; the live wrapper may prefer 8c for faster signal accumulation.
+
+Implication for v1 trading layer: **default GateConfig should set min_edge_cents=10.0**. The current default in code is 5.0 (matches the original HANDOFF guards); we keep that default but the v1 trading wrapper should override it.
+
 ### What's next (engineering)
 
-1. **Extend backfill to 7-14 days** for walk-forward validation (`scripts/backfill_kxbtc.py --start 2026-05-06 --end 2026-05-20`). Same DB; the progress table will skip already-fetched chunks.
+1. **Extend backfill to 7-14 days** for walk-forward validation (`scripts/backfill_kxbtc.py --start 2026-05-13 --end 2026-05-20`). Same DB; the progress table will skip already-fetched chunks.
 2. **Replace synthetic bid/ask with orderbook L2** when running on bins that have orderbook captures. The loader already has the hook (`yes_bid_cents`/`yes_ask_cents` on `TickPoint`); needs a parallel loader that reads from the recorder Parquet instead of synthesizing from trades.
-3. **Build the live trading wrapper** — subscribes to active B-prefix bins, computes implied probability at each tick, filters by the gates above, emits paper-trading orders. Starts in paper mode; lifts to live after `N` paper-trade days match expected PnL.
+3. **Build the live trading wrapper** — subscribes to active B-prefix bins, computes implied probability at each tick, filters by the gates above (with min_edge=10c per the sensitivity sweep), emits paper-trading log lines. Starts in paper mode; lifts to live after `N` paper-trade days match expected PnL.
 4. **Mean-reversion drift research (future)** — replace log-normal with Ornstein-Uhlenbeck or jump-diffusion; should recover positive signal in the 10-30 min BUY band that pure GBM misses.
 
 ## Sprint 5 state (Days 1-5 shipped, Step A next)
