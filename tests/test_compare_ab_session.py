@@ -166,6 +166,23 @@ def test_main_on_passing_data_never_touches_the_token(tmp_path: Path) -> None:
     assert verdict.exists() == existed_before
 
 
+def test_table_includes_net_realized_usd(capsys) -> None:
+    """Cosmetic 'net realized (USD)' row = pnl_cents / 100."""
+    control = cas.ArmStats(
+        label="Control", n_entries=45, n=45, win_rate=0.444,
+        cap_weighted=0.039, pnl_cents=73.2, risk_cents=1876.0, avg_abs_edge=13.7,
+    )
+    treatment = cas.ArmStats(
+        label="Treatment(30-60m)", n_entries=0, n=0, win_rate=0.0,
+        cap_weighted=0.0, pnl_cents=0.0, risk_cents=0.0, avg_abs_edge=0.0,
+    )
+    cas.print_comparison(control, treatment, min_settled=30, min_cap_weighted=0.10)
+    out = capsys.readouterr().out
+    assert "net realized (USD)" in out
+    assert "$+0.73" in out   # 73.2c -> $0.73
+    assert "$+0.00" in out   # treatment empty
+
+
 def test_parse_args_repeatable_and_defaults() -> None:
     args = cas._parse_args([
         "--control", "a.jsonl", "--control", "b.jsonl",

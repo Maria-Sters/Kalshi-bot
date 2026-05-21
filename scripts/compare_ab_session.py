@@ -147,6 +147,8 @@ def print_comparison(
         ("win rate", _pct(control), _pct(treatment)),
         ("cap-weighted PnL/$", _cw(control), _cw(treatment)),
         ("total PnL (c)", f"{control.pnl_cents:+.1f}", f"{treatment.pnl_cents:+.1f}"),
+        ("net realized (USD)",
+         f"${control.pnl_cents / 100:+.2f}", f"${treatment.pnl_cents / 100:+.2f}"),
         ("total risk (c)", f"{control.risk_cents:.1f}", f"{treatment.risk_cents:.1f}"),
         ("avg |edge| (c)", _edge(control), _edge(treatment)),
     ]
