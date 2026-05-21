@@ -545,6 +545,7 @@ async def run_paper(args: argparse.Namespace) -> int:
         implied_prob_lo=args.implied_prob_lo,
         implied_prob_hi=args.implied_prob_hi,
         max_spread_cents=args.max_spread_cents,
+        enable_short_band=not args.disable_short_band,
     )
     book = PaperBook()
     counters = _RunnerCounters()
@@ -559,6 +560,8 @@ async def run_paper(args: argparse.Namespace) -> int:
           f"duration={'infinite' if args.duration <= 0 else f'{args.duration}s'}  "
           f"settle={args.settle_source}",
           flush=True)
+    bands = "30-60min ONLY" if args.disable_short_band else "5-10min + 30-60min"
+    print(f"  time-bands={bands}", flush=True)
     if args.settle_source == "brti":
         print("  BRTI: streaming live in-process (rolling 60s-avg buffer); "
               "no DuckDB needed.", flush=True)
@@ -656,6 +659,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Reject illiquid bins with ask-bid spread above this "
                         "(default 10). Guards against the wide-spread "
                         "negative-EV trap found in the Day 8 wall-clock run.")
+    p.add_argument("--disable-short-band", action="store_true",
+                   help="Drop the 5-10 min pre-close band; trade ONLY the "
+                        "30-60 min band. Default off (dual-band, matching the "
+                        "active runs). Day 8-9 finding: the short band was "
+                        "net-negative live, and dropping it improved the "
+                        "backtest (+0.21 -> +0.28). Set this for the live A/B.")
     p.add_argument("--size", type=int, default=1, help="Contracts per paper entry.")
     p.add_argument("--vol-lookback-minutes", type=int, default=30)
     p.add_argument("--min-vol-samples", type=int, default=10)

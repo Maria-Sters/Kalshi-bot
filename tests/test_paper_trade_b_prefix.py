@@ -152,6 +152,7 @@ def test_parse_args_defaults_match_sweep_optimum() -> None:
     assert args.max_spread_cents == 10   # wide-spread guard (Day 8 finding)
     assert args.duration == 0.0
     assert args.poll_interval == 30.0
+    assert args.disable_short_band is False  # dual-band default (live unchanged)
 
 
 def test_parse_args_overrides() -> None:
@@ -163,6 +164,12 @@ def test_parse_args_overrides() -> None:
     assert args.poll_interval == 60.0
     assert args.min_edge_cents == 8.0
     assert args.size == 5
+
+
+def test_parse_args_disable_short_band() -> None:
+    # Default off so an un-flagged launch matches the active dual-band runs.
+    assert ptbp._parse_args([]).disable_short_band is False
+    assert ptbp._parse_args(["--disable-short-band"]).disable_short_band is True
 
 
 def test_parse_args_settle_source_default_proxy() -> None:
