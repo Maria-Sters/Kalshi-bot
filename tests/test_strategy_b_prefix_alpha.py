@@ -172,6 +172,81 @@ def test_custom_min_edge_gate_threshold() -> None:
     assert result.reason == "edge_too_small"
 
 
+# -------------------- max-edge cap (Day 8-9 paper finding) --------------------
+
+
+def test_max_edge_cap_skips_extreme_edge() -> None:
+    """|edge| >= max_edge_cents is rejected (model-overshoot cohort)."""
+    cfg = GateConfig(max_edge_cents=20.0)
+    # bid 70 / ask 74 → mid 72, implied ≈ 0.40 → edge ≈ -32c → |32| >= 20.
+    result = evaluate_gate(
+        **_good_inputs(yes_bid_cents=70, yes_ask_cents=74), config=cfg,
+    )
+    assert isinstance(result, GateSkip)
+    assert result.reason == "edge_too_large"
+
+
+def test_max_edge_cap_allows_edge_below_cap() -> None:
+    """An edge below the cap still produces a decision."""
+    cfg = GateConfig(max_edge_cents=20.0)
+    # Default inputs → edge ≈ +18c < 20 → still BUY YES.
+    result = evaluate_gate(**_good_inputs(), config=cfg)
+    assert isinstance(result, GateDecision)
+    assert abs(result.edge_cents) < 20.0
+
+
+def test_no_max_edge_cap_by_default_allows_extreme_edge() -> None:
+    """Default config (no cap) lets a >20c edge through (regression)."""
+    result = evaluate_gate(**_good_inputs(yes_bid_cents=70, yes_ask_cents=74))
+    assert isinstance(result, GateDecision)
+    assert result.side == "sell_yes"
+    assert abs(result.edge_cents) >= 20.0
+
+
+def test_gate_config_rejects_max_edge_below_min_edge() -> None:
+    with pytest.raises(ValueError, match="max_edge_cents"):
+        GateConfig(min_edge_cents=10.0, max_edge_cents=5.0)
+    with pytest.raises(ValueError, match="max_edge_cents"):
+        GateConfig(min_edge_cents=10.0, max_edge_cents=10.0)  # must be strictly >
+
+
+# -------------------- short-band toggle (Day 8-9 paper finding) --------------
+
+
+def test_disable_short_band_rejects_short_tick() -> None:
+    """With the short band off, a 5-10 min tick falls below the only band."""
+    cfg = GateConfig(enable_short_band=False)
+    result = evaluate_gate(**_good_inputs(seconds_to_close=500), config=cfg)
+    assert isinstance(result, GateSkip)
+    assert result.reason == "sec_to_close_below_min"
+
+
+def test_disable_short_band_accepts_long_tick() -> None:
+    """With the short band off, a 30-60 min tick is still accepted on time."""
+    cfg = GateConfig(enable_short_band=False)
+    result = evaluate_gate(**_good_inputs(seconds_to_close=2000), config=cfg)
+    # May skip for implied/edge at the longer horizon, but NOT on time.
+    if isinstance(result, GateSkip):
+        assert result.reason not in (
+            "sec_to_close_below_min",
+            "sec_to_close_in_dead_zone",
+            "sec_to_close_above_max",
+        )
+
+
+def test_disable_short_band_still_rejects_above_max() -> None:
+    cfg = GateConfig(enable_short_band=False)
+    result = evaluate_gate(**_good_inputs(seconds_to_close=4000), config=cfg)
+    assert isinstance(result, GateSkip)
+    assert result.reason == "sec_to_close_above_max"
+
+
+def test_short_band_enabled_by_default_accepts_short_tick() -> None:
+    """Regression: default config still trades the 5-10 min band."""
+    result = evaluate_gate(**_good_inputs())  # sec=500, short band
+    assert isinstance(result, GateDecision)
+
+
 # -------------------- time-to-close gates --------------------
 
 
@@ -337,6 +412,8 @@ def test_default_config_matches_handoff_guards() -> None:
     assert cfg.implied_prob_lo == 0.1
     assert cfg.implied_prob_hi == 0.5
     assert cfg.max_spread_cents == 10
+    assert cfg.max_edge_cents is None      # no cap by default (live unchanged)
+    assert cfg.enable_short_band is True   # dual-band by default
 
 
 # -------------------- Skip reason coverage --------------------

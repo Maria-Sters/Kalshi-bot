@@ -167,6 +167,8 @@ def _print_report(
         f"  implied_prob band:   "
         f"[{config.implied_prob_lo}, {config.implied_prob_hi}]"
     )
+    print(f"  max_edge_cents:      {config.max_edge_cents}")
+    print(f"  enable_short_band:   {config.enable_short_band}")
     print()
 
     print("Skip reasons (per tick):")
@@ -228,6 +230,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Reject bins with ask-bid spread above this "
                         "(default 10; backtest synthetic spreads are 2c "
                         "so this is a no-op on backtest CSVs).")
+    p.add_argument("--max-edge-cents", type=float, default=None,
+                   help="Skip entries with |edge| >= this (cents). Default "
+                        "None = no cap. Day 8-9 paper runs found the "
+                        ">=20c-edge cohort lost badly (model overshoot).")
+    p.add_argument("--disable-short-band", action="store_true",
+                   help="Drop the 5-10 min band entirely; accept only the "
+                        "30-60 min band (Day 8-9 paper finding: the short "
+                        "band was net-negative).")
     return p.parse_args(argv)
 
 
@@ -245,6 +255,8 @@ def main(argv: list[str] | None = None) -> int:
         implied_prob_lo=args.implied_prob_lo,
         implied_prob_hi=args.implied_prob_hi,
         max_spread_cents=args.max_spread_cents,
+        max_edge_cents=args.max_edge_cents,
+        enable_short_band=not args.disable_short_band,
     )
     trades, skip_counts = _replay(args.csv, config)
     _print_report(trades, skip_counts, config)

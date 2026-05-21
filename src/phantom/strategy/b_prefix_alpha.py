@@ -57,6 +57,18 @@ class GateConfig:
     # spread exceeds this cap. The backtest's synthesized 2c spreads all
     # pass, so this only removes live illiquid bins the backtest never had.
     max_spread_cents: int = 10
+    # Max |edge| (cents). Day 8-9 paper runs found the >=20c-edge cohort
+    # lost badly (model overshoot — "too good to be true" quotes are
+    # usually a stale/illiquid book, not real alpha). When set, skip
+    # entries whose |edge| meets/exceeds this cap. None (default) = no
+    # cap, so the live runner — which doesn't set this field — is
+    # unchanged.
+    max_edge_cents: float | None = None
+    # When False, the short (5-10 min) band is dropped entirely and only
+    # the long (30-60 min) band is accepted. Day 8-9 paper runs found the
+    # short band net-negative. Default True preserves the dual-band
+    # behavior (and the live runner's, which doesn't set this field).
+    enable_short_band: bool = True
     drift: float = 0.0  # passed through to bin_implied_probability
 
     def __post_init__(self) -> None:
@@ -67,6 +79,14 @@ class GateConfig:
         if self.max_spread_cents < 1:
             raise ValueError(
                 f"max_spread_cents must be >= 1, got {self.max_spread_cents}"
+            )
+        if (
+            self.max_edge_cents is not None
+            and self.max_edge_cents <= self.min_edge_cents
+        ):
+            raise ValueError(
+                f"max_edge_cents ({self.max_edge_cents}) must be > "
+                f"min_edge_cents ({self.min_edge_cents})"
             )
         if not 0.0 <= self.implied_prob_lo <= self.implied_prob_hi <= 1.0:
             raise ValueError(
@@ -93,6 +113,7 @@ SKIP_REASONS = (
     "missing_bid_ask",
     "spread_too_wide",
     "edge_too_small",
+    "edge_too_large",
     "sec_to_close_below_min",
     "sec_to_close_in_dead_zone",
     "sec_to_close_above_max",
@@ -172,21 +193,33 @@ def evaluate_gate(
     if yes_ask_cents - yes_bid_cents > config.max_spread_cents:
         return GateSkip(reason="spread_too_wide")
 
-    # Time-to-close gate. We trade in EITHER the 5-10 min OR 30-60 min
-    # band; skip everything else (mean-reversion zone + stale-quote zone).
+    # Time-to-close gate. With both bands enabled we trade in EITHER the
+    # 5-10 min OR 30-60 min band (skip the 10-30 min mean-reversion zone
+    # and the <5 min stale-quote zone). With the short band disabled, only
+    # the 30-60 min band is accepted — anything below long_lo is rejected.
     sec = float(seconds_to_close)
-    if sec < config.sec_to_close_short_lo:
-        return GateSkip(
-            reason="sec_to_close_below_min", seconds_to_close=sec,
-        )
-    if config.sec_to_close_short_hi <= sec < config.sec_to_close_long_lo:
-        return GateSkip(
-            reason="sec_to_close_in_dead_zone", seconds_to_close=sec,
-        )
-    if sec > config.sec_to_close_long_hi:
-        return GateSkip(
-            reason="sec_to_close_above_max", seconds_to_close=sec,
-        )
+    if config.enable_short_band:
+        if sec < config.sec_to_close_short_lo:
+            return GateSkip(
+                reason="sec_to_close_below_min", seconds_to_close=sec,
+            )
+        if config.sec_to_close_short_hi <= sec < config.sec_to_close_long_lo:
+            return GateSkip(
+                reason="sec_to_close_in_dead_zone", seconds_to_close=sec,
+            )
+        if sec > config.sec_to_close_long_hi:
+            return GateSkip(
+                reason="sec_to_close_above_max", seconds_to_close=sec,
+            )
+    else:
+        if sec < config.sec_to_close_long_lo:
+            return GateSkip(
+                reason="sec_to_close_below_min", seconds_to_close=sec,
+            )
+        if sec > config.sec_to_close_long_hi:
+            return GateSkip(
+                reason="sec_to_close_above_max", seconds_to_close=sec,
+            )
 
     # Compute the model probability + edge.
     implied = bin_implied_probability(
@@ -222,6 +255,16 @@ def evaluate_gate(
     if abs(edge) < config.min_edge_cents:
         return GateSkip(
             reason="edge_too_small",
+            edge_cents=edge, implied_prob=implied,
+            seconds_to_close=sec,
+        )
+
+    # Edge magnitude CAP (Day 8-9 paper finding: the >=20c-edge cohort
+    # lost badly — extreme model edge usually means a stale/illiquid book,
+    # not real alpha). Skip when configured and |edge| meets/exceeds it.
+    if config.max_edge_cents is not None and abs(edge) >= config.max_edge_cents:
+        return GateSkip(
+            reason="edge_too_large",
             edge_cents=edge, implied_prob=implied,
             seconds_to_close=sec,
         )
