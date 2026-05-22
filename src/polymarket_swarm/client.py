@@ -1,24 +1,109 @@
 """Polymarket market-data client.
 
-Fetches live, active binary (YES/NO) event markets. A thin async wrapper
-over Polymarket's public REST surface (the Gamma markets API for
-discovery + the CLOB API for live prices/order books).
+Fetches live, active binary (YES/NO) event markets from Polymarket's public
+Gamma API. The Gamma `/markets` response already carries YES/NO prices,
+volume, liquidity, token ids, and the resolution date, so discovery needs
+only Gamma; the CLOB endpoint is reserved for future order placement.
 
-SCAFFOLD ONLY (Sprint 6): the network methods raise `NotImplementedError`.
-This module fixes the *contract* the rest of the pipeline depends on —
-what a market looks like and how we ask for active ones — so the data
-flow can be reviewed before any live integration is built.
+Gamma quirks handled here (verified against the live API 2026-05-21):
+  - `/markets` returns a JSON LIST; `/markets/{id}` returns a single object.
+  - `outcomes`, `outcomePrices`, `clobTokenIds` arrive as JSON-ENCODED
+    STRINGS (e.g. '["Yes", "No"]'), not arrays - each is `json.loads`'d.
+  - Binary markets have outcomes ["Yes", "No"]; YES/NO are matched by LABEL,
+    not position, and non-binary markets are skipped.
+  - An unknown market id returns HTTP 404 -> None.
 """
 from __future__ import annotations
 
+import json
 from typing import Any
+
+import httpx
 
 from polymarket_swarm.models import BinaryMarket
 
-# Polymarket public endpoints (recorded here for the eventual implementation;
-# unused while the client is a scaffold).
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 CLOB_API_BASE = "https://clob.polymarket.com"
+
+
+def _loads_list(raw: Any) -> list[Any]:
+    """Decode a Gamma field that may be a list or a JSON-encoded string."""
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
+
+
+def _as_float(raw: Any) -> float:
+    """Coerce a Gamma numeric field to float, defaulting to 0.0."""
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _yes_no_indices(outcomes: list[Any]) -> tuple[int, int] | None:
+    """Return `(yes_index, no_index)` if `outcomes` is a YES/NO pair, else None.
+
+    Matches by label (case-insensitive) so a market that lists outcomes as
+    ["No", "Yes"] still maps prices/tokens to the correct side.
+    """
+    yes_i: int | None = None
+    no_i: int | None = None
+    for i, label in enumerate(outcomes):
+        normalized = str(label).strip().lower()
+        if normalized == "yes":
+            yes_i = i
+        elif normalized == "no":
+            no_i = i
+    if yes_i is None or no_i is None:
+        return None
+    return yes_i, no_i
+
+
+def parse_market(raw: dict[str, Any]) -> BinaryMarket | None:
+    """Project one Gamma market object into a `BinaryMarket`.
+
+    Returns None when the row is not a parseable binary YES/NO market:
+    wrong type, missing id, non-binary outcomes, or a YES/NO index that
+    falls outside the price array. Does NOT enforce active/closed - callers
+    apply that policy (see `_is_active`).
+    """
+    if not isinstance(raw, dict):
+        return None
+    market_id = str(raw.get("id") or "")
+    if not market_id:
+        return None
+    indices = _yes_no_indices(_loads_list(raw.get("outcomes")))
+    if indices is None:
+        return None
+    yes_i, no_i = indices
+    prices = _loads_list(raw.get("outcomePrices"))
+    if max(yes_i, no_i) >= len(prices):
+        return None
+    tokens = _loads_list(raw.get("clobTokenIds"))
+    return BinaryMarket(
+        market_id=market_id,
+        question=str(raw.get("question") or ""),
+        slug=str(raw.get("slug") or ""),
+        yes_price=_as_float(prices[yes_i]),
+        no_price=_as_float(prices[no_i]),
+        end_date_iso=str(raw.get("endDate") or raw.get("endDateIso") or ""),
+        volume_usd=_as_float(raw.get("volumeNum")),
+        liquidity_usd=_as_float(raw.get("liquidityNum")),
+        yes_token_id=str(tokens[yes_i]) if yes_i < len(tokens) else "",
+        no_token_id=str(tokens[no_i]) if no_i < len(tokens) else "",
+    )
+
+
+def _is_active(raw: dict[str, Any]) -> bool:
+    """True iff the Gamma row is active and not closed."""
+    return bool(raw.get("active")) and not bool(raw.get("closed"))
 
 
 class PolymarketClient:
@@ -29,13 +114,13 @@ class PolymarketClient:
     gamma_base:
         Base URL for the Gamma markets/discovery API.
     clob_base:
-        Base URL for the CLOB price/order-book API.
+        Base URL for the CLOB API (reserved for future order placement).
     http_client:
-        An injected async HTTP client (e.g. `httpx.AsyncClient`). Kept as
-        `Any` for now so the scaffold carries no hard HTTP dependency;
-        the concrete implementation will narrow this.
+        An injected `httpx.AsyncClient`. If omitted, one is created lazily
+        and owned by this object (closed by `aclose`); an injected client is
+        never closed here.
     timeout_seconds:
-        Per-request timeout for the eventual implementation.
+        Per-request timeout for the lazily-created client.
     """
 
     def __init__(
@@ -43,13 +128,19 @@ class PolymarketClient:
         *,
         gamma_base: str = GAMMA_API_BASE,
         clob_base: str = CLOB_API_BASE,
-        http_client: Any | None = None,
+        http_client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
-        self.gamma_base = gamma_base
-        self.clob_base = clob_base
+        self.gamma_base = gamma_base.rstrip("/")
+        self.clob_base = clob_base.rstrip("/")
         self._http = http_client
+        self._owns_client = http_client is None
         self.timeout_seconds = timeout_seconds
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self.timeout_seconds)
+        return self._http
 
     async def fetch_active_markets(
         self,
@@ -57,26 +148,54 @@ class PolymarketClient:
         limit: int = 100,
         min_liquidity_usd: float = 0.0,
     ) -> list[BinaryMarket]:
-        """Return active, tradeable binary markets, newest/most-liquid first.
+        """Return active binary YES/NO markets, highest-volume first.
 
-        The implementation will query the Gamma API for `active=true,
-        closed=false` markets, keep only two-outcome YES/NO markets, join
-        live YES/NO prices from the CLOB, and project each into a
-        `BinaryMarket`. `limit` caps the result count; `min_liquidity_usd`
-        drops thin books up front.
-
-        Returns an empty list if nothing qualifies. Raises on transport
-        errors in the real implementation.
+        Queries Gamma for `active=true, closed=false` ordered by volume,
+        keeps only two-outcome YES/NO markets, and drops any below
+        `min_liquidity_usd`. `limit` is the API page size; non-binary and
+        thin markets are filtered client-side, so the result may be shorter
+        than `limit`. Returns `[]` if nothing qualifies; raises on transport
+        / non-2xx errors.
         """
-        raise NotImplementedError("Sprint 6 scaffold: live fetch not wired yet")
+        params: dict[str, Any] = {
+            "active": "true",
+            "closed": "false",
+            "limit": int(limit),
+            "order": "volumeNum",
+            "ascending": "false",
+        }
+        resp = await self._client().get(f"{self.gamma_base}/markets", params=params)
+        resp.raise_for_status()
+        data = resp.json()
+        rows = data if isinstance(data, list) else []
+        markets: list[BinaryMarket] = []
+        for raw in rows:
+            if not isinstance(raw, dict) or not _is_active(raw):
+                continue
+            market = parse_market(raw)
+            if market is None or market.liquidity_usd < min_liquidity_usd:
+                continue
+            markets.append(market)
+        return markets
 
     async def fetch_market(self, market_id: str) -> BinaryMarket | None:
-        """Fetch a single market by id with refreshed live prices.
+        """Fetch a single market by id with refreshed prices.
 
-        Returns `None` if the market does not exist or is no longer active.
+        Returns `None` if the market does not exist (HTTP 404), is no longer
+        active/closed, or is not a binary YES/NO market.
         """
-        raise NotImplementedError("Sprint 6 scaffold: live fetch not wired yet")
+        resp = await self._client().get(f"{self.gamma_base}/markets/{market_id}")
+        if resp.status_code == httpx.codes.NOT_FOUND:
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+        raw = data[0] if isinstance(data, list) and data else data
+        if not isinstance(raw, dict) or not _is_active(raw):
+            return None
+        return parse_market(raw)
 
     async def aclose(self) -> None:
-        """Release the underlying HTTP client, if this object owns it."""
-        raise NotImplementedError("Sprint 6 scaffold: lifecycle not wired yet")
+        """Close the underlying HTTP client iff this object created it."""
+        if self._http is not None and self._owns_client:
+            await self._http.aclose()
+            self._http = None
