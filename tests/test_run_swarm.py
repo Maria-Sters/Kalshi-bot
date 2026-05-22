@@ -33,8 +33,9 @@ _SPEC.loader.exec_module(rs)
 def test_parse_args_defaults() -> None:
     a = rs._parse_args([])
     assert a.model == "llama3"
-    assert a.max_markets == 3
-    assert a.scan_limit == 200
+    assert a.max_markets == 20          # wide survey default
+    assert a.scan_limit == 500          # scan deep to find contested markets
+    assert a.out == "data/swarm_runs/swarm_edges.csv"
     assert a.min_yes_price == 0.15
     assert a.max_yes_price == 0.85
     assert a.rounds == 2
@@ -99,3 +100,75 @@ def test_format_decision_contains_key_fields() -> None:
     assert "94.59" in out
     assert "0.260" in out and "0.400" in out  # prior + swarm probability
     assert "bull case holds" in out
+
+
+def _mk_decision(
+    *, market_id: str = "M", prior: float = 0.30, swarm: float = 0.40,
+    action: TradeAction = TradeAction.PASS, stake: float = 0.0, rationale: str = "r",
+) -> SwarmDecision:
+    bull = AnalystArgument(stance=AnalystStance.BULL, thesis="u", estimated_probability=swarm)
+    bear = AnalystArgument(stance=AnalystStance.BEAR, thesis="d", estimated_probability=prior)
+    return SwarmDecision(
+        market=BinaryMarket(
+            market_id=market_id, question=f"Will {market_id}?", slug="s",
+            yes_price=prior, no_price=1.0 - prior, end_date_iso="",
+        ),
+        assessment=RiskAssessment(
+            market_id=market_id, final_probability=swarm,
+            market_implied_probability=prior, edge=swarm - prior, action=action,
+            kelly_fraction=0.0, suggested_stake_usd=stake, rationale=rationale,
+        ),
+        transcript=DebateTranscript(
+            market_id=market_id, bull=bull, bear=bear,
+            exchanges=(DebateRound(number=1, bull=bull, bear=bear),),
+        ),
+    )
+
+
+def test_edge_distribution_flags_directional_lean() -> None:
+    decisions = [
+        _mk_decision(market_id="A", prior=0.30, swarm=0.36),                 # above
+        _mk_decision(market_id="B", prior=0.40, swarm=0.45),                 # above
+        _mk_decision(market_id="C", prior=0.50, swarm=0.40, action=TradeAction.BUY_NO),  # below
+        _mk_decision(market_id="D", prior=0.20, swarm=0.20),                 # equal
+    ]
+    d = rs._edge_distribution(decisions)
+    assert d["n"] == 4
+    assert d["above"] == 2
+    assert d["below"] == 1
+    assert d["equal"] == 1
+    assert d["actionable"] == 1
+    assert abs(d["mean_edge"] - 0.0025) < 1e-6  # (0.06 + 0.05 - 0.10 + 0)/4
+
+
+def test_edge_distribution_empty() -> None:
+    d = rs._edge_distribution([])
+    assert d["n"] == 0
+    assert d["mean_edge"] == 0.0
+
+
+def test_decision_row_maps_fields() -> None:
+    row = rs._decision_row(
+        "2026-05-21T00:00:00Z",
+        _mk_decision(market_id="X", prior=0.30, swarm=0.40,
+                     action=TradeAction.BUY_YES, stake=12.5, rationale="because"),
+    )
+    assert row["run_utc"] == "2026-05-21T00:00:00Z"
+    assert row["market_id"] == "X"
+    assert row["prior"] == 0.30
+    assert row["swarm_prob"] == 0.40
+    assert abs(float(row["edge"]) - 0.10) < 1e-9
+    assert row["action"] == "buy_yes"
+    assert row["stake_usd"] == 12.5
+    assert row["rationale"] == "because"
+
+
+def test_write_edge_log_appends_with_single_header(tmp_path: Path) -> None:
+    out = tmp_path / "nested" / "edges.csv"
+    rs._write_edge_log(out, [rs._decision_row("R1", _mk_decision(market_id="A"))])
+    rs._write_edge_log(out, [rs._decision_row("R2", _mk_decision(market_id="B"))])
+    text = out.read_text(encoding="utf-8")
+    assert text.count("run_utc") == 1  # header written exactly once
+    assert "R1" in text and "R2" in text  # both runs appended
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert len(lines) == 3  # header + 2 data rows

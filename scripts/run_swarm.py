@@ -11,16 +11,25 @@ order placement is not implemented). Sizing is paper Kelly on a notional
 bankroll.
 
 Requires a local Ollama server. Start your model first, e.g.:
-    ollama run llama3
+    ollama run llama3        # or `ollama run phi3` - much faster on CPU
+
+Per-market prior/swarm/edge rows are APPENDED to a CSV (default
+data/swarm_runs/swarm_edges.csv), and each run prints an edge-distribution
+summary. Pool many runs to build a 20+ sample and check for a systemic
+Bull-lean (swarm consistently above the market prior).
 
 Usage:
-    uv run python scripts/run_swarm.py --max-markets 3 --model llama3
+    # wide survey on a CPU-friendly model:
+    uv run python scripts/run_swarm.py --model phi3
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
 from polymarket_swarm.client import PolymarketClient
 from polymarket_swarm.engine import PolymarketSwarmEngine
@@ -33,13 +42,18 @@ from polymarket_swarm.swarm import AnalystSwarm
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", default="llama3", help="Ollama model tag (llama3/mistral/phi3).")
+    p.add_argument("--model", default="llama3",
+                   help="Ollama model tag. llama3 is the default; phi3/mistral are "
+                        "much faster on CPU - use --model phi3 for wide surveys.")
     p.add_argument("--ollama-url", default="http://localhost:11434/v1")
-    p.add_argument("--max-markets", type=int, default=3,
-                   help="Markets to evaluate (each = 1 search + ~5 local LLM calls).")
-    p.add_argument("--scan-limit", type=int, default=200,
-                   help="API page size to scan for candidates before filtering "
-                        "(must exceed --max-markets when the band is tight).")
+    p.add_argument("--max-markets", type=int, default=20,
+                   help="Max markets to evaluate (each = 1 search + ~5 local LLM "
+                        "calls). Caps at however many pass the contested-band filter.")
+    p.add_argument("--scan-limit", type=int, default=500,
+                   help="API page size to scan for candidates before filtering.")
+    p.add_argument("--out", default="data/swarm_runs/swarm_edges.csv",
+                   help="CSV path; per-market prior/swarm/edge rows are APPENDED "
+                        "(pool across runs to grow the sample). Pass '' to disable.")
     p.add_argument("--min-liquidity-usd", type=float, default=5_000.0)
     p.add_argument("--min-yes-price", type=float, default=0.15)
     p.add_argument("--max-yes-price", type=float, default=0.85)
@@ -97,6 +111,59 @@ def _format_decision(decision: SwarmDecision) -> str:
     )
 
 
+_EDGE_LOG_FIELDS = [
+    "run_utc", "market_id", "question", "prior", "swarm_prob",
+    "edge", "action", "stake_usd", "rationale",
+]
+
+
+def _decision_row(run_utc: str, decision: SwarmDecision) -> dict[str, object]:
+    """One CSV row capturing the prior vs swarm probability + sizing."""
+    a = decision.assessment
+    return {
+        "run_utc": run_utc,
+        "market_id": decision.market.market_id,
+        "question": decision.market.question,
+        "prior": round(a.market_implied_probability, 4),
+        "swarm_prob": round(a.final_probability, 4),
+        "edge": round(a.edge, 4),
+        "action": a.action.value,
+        "stake_usd": round(a.suggested_stake_usd, 2),
+        "rationale": a.rationale,
+    }
+
+
+def _write_edge_log(path: Path, rows: list[dict[str, object]]) -> None:
+    """Append rows to the edge-log CSV (header written once). Pooling many
+    runs into one file is how the 20+ edge-distribution sample is built."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not path.exists()
+    with path.open("a", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_EDGE_LOG_FIELDS)
+        if new_file:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+def _edge_distribution(decisions: list[SwarmDecision]) -> dict[str, float]:
+    """Signed edge (swarm - prior) summary. A persistently positive mean +
+    `above` >> `below` is the signature of a systemic Bull-lean."""
+    edges = [d.assessment.edge for d in decisions]
+    n = len(edges)
+    actionable = sum(
+        1 for d in decisions if d.assessment.action is not TradeAction.PASS
+    )
+    return {
+        "n": n,
+        "mean_edge": (sum(edges) / n) if n else 0.0,
+        "mean_abs_edge": (sum(abs(e) for e in edges) / n) if n else 0.0,
+        "above": sum(1 for e in edges if e > 0),
+        "below": sum(1 for e in edges if e < 0),
+        "equal": sum(1 for e in edges if e == 0),
+        "actionable": actionable,
+    }
+
+
 def _print_report(decisions: list[SwarmDecision]) -> None:
     actionable = [d for d in decisions if d.assessment.action is not TradeAction.PASS]
     print("\n" + "=" * 74)
@@ -105,6 +172,15 @@ def _print_report(decisions: list[SwarmDecision]) -> None:
     for decision in decisions:
         print(_format_decision(decision))
         print("-" * 74)
+    dist = _edge_distribution(decisions)
+    print("\nEDGE DISTRIBUTION (signed: swarm - prior):")
+    print(f"  n:             {int(dist['n'])}")
+    print(f"  mean edge:     {dist['mean_edge']:+.4f}   (persistently >0 => Bull-lean)")
+    print(f"  mean |edge|:   {dist['mean_abs_edge']:.4f}")
+    print(f"  swarm > prior: {int(dist['above'])}")
+    print(f"  swarm < prior: {int(dist['below'])}")
+    print(f"  swarm = prior: {int(dist['equal'])}")
+    print(f"  actionable:    {int(dist['actionable'])}  (|edge| >= min-edge)")
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -135,7 +211,15 @@ async def run(args: argparse.Namespace) -> int:
             a = decision.assessment
             print(f"        -> {a.action.value.upper()} "
                   f"(swarm P={a.final_probability:.2f}, edge {a.edge:+.3f})", flush=True)
+        if args.out:
+            run_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _write_edge_log(
+                Path(args.out), [_decision_row(run_utc, d) for d in decisions],
+            )
         _print_report(decisions)
+        if args.out:
+            print(f"\nEdge log appended -> {args.out}  "
+                  f"(pool runs to grow the sample for the Bull-lean check).")
         return 0
     except Exception as exc:  # surface a friendly hint for the common case
         print(f"\nRun failed: {exc}", file=sys.stderr)
