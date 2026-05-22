@@ -15,6 +15,7 @@ dependencies = [
     "pyarrow>=17.0",
     "duckdb>=1.0",
     "ddgs>=9.14.4",
+    "mcp>=1.27.1",
 ]
 
 [dependency-groups]
