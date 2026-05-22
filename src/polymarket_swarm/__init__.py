@@ -42,6 +42,7 @@ from polymarket_swarm.models import (
     TradeAction,
     now_ms,
 )
+from polymarket_swarm.providers import DuckDuckGoSearchProvider, OllamaLLMClient
 from polymarket_swarm.risk import RiskManager, recommend_position
 from polymarket_swarm.swarm import AnalystSwarm, LLMClient
 
@@ -52,10 +53,12 @@ __all__ = [
     "BinaryMarket",
     "DebateRound",
     "DebateTranscript",
+    "DuckDuckGoSearchProvider",
     "IntelligenceGatherer",
     "LLMClient",
     "MarketContext",
     "MarketIntelligence",
+    "OllamaLLMClient",
     "PolymarketClient",
     "PolymarketSwarmEngine",
     "RiskAssessment",

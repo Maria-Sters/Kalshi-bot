@@ -14,6 +14,7 @@ dependencies = [
     "orjson>=3.10",
     "pyarrow>=17.0",
     "duckdb>=1.0",
+    "ddgs>=9.14.4",
 ]
 
 [dependency-groups]
