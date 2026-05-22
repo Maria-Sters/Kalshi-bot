@@ -29,9 +29,9 @@ import httpx
 
 BASE = "https://api.elections.kalshi.com/trade-api/v2"
 ASSETS: dict[str, list[str]] = {
-    "BTC": ["KXBTC15M", "KXBTC"],
-    "ETH": ["KXETH15M", "KXETH"],
-    "XRP": ["KXXRP15M", "KXXRP"],
+    "BTC": ["KXBTC15M", "KXBTC", "KXBTCD"],
+    "ETH": ["KXETH15M", "KXETH", "KXETHD"],
+    "XRP": ["KXXRP15M", "KXXRP", "KXXRPD"],
 }
 
 
@@ -55,10 +55,11 @@ def _ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
         CREATE TABLE IF NOT EXISTS markets (
             ticker TEXT PRIMARY KEY, series TEXT, asset TEXT, freq TEXT,
             strike_type TEXT, strike_usd DOUBLE, close_ms BIGINT,
-            result TEXT, expiration_value DOUBLE
+            result TEXT, expiration_value DOUBLE, open_ms BIGINT
         )
         """
     )
+    con.execute("ALTER TABLE markets ADD COLUMN IF NOT EXISTS open_ms BIGINT")
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS trades (
@@ -137,6 +138,7 @@ def parse_market(m: dict, series: str, asset: str, freq: str) -> tuple:
         _f(raw_strike) if raw_strike is not None else None,
         _ms(str(m.get("close_time", ""))),
         str(m.get("result", "")), _f(ev) if ev not in (None, "") else None,
+        _ms(str(m.get("open_time", ""))),
     )
 
 
@@ -163,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     with httpx.Client(timeout=20.0, headers={"User-Agent": "phantom-copy/backfill"}) as cl:
         for asset in assets:
             for series in ASSETS.get(asset, []):
-                freq = "15M" if "15M" in series else "1H"
+                freq = "15M" if "15M" in series else ("D" if series.endswith("D") else "1H")
                 settled = fetch_settled(cl, series, args.max_markets_per_series)
                 new_rows = []
                 for m in settled:
@@ -174,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                     have.add(row[0])
                 if new_rows:
                     con.executemany(
-                        "INSERT OR REPLACE INTO markets VALUES (?,?,?,?,?,?,?,?,?)", new_rows,
+                        "INSERT OR REPLACE INTO markets VALUES (?,?,?,?,?,?,?,?,?,?)", new_rows,
                     )
                     n_markets += len(new_rows)
                 for row in new_rows:
