@@ -126,7 +126,7 @@ class OllamaLLMClient:
         model: str = "llama3",
         base_url: str = OLLAMA_BASE_URL,
         temperature: float = 0.3,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 600.0,  # CPU inference is slow (~80s+/call)
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.model = model
