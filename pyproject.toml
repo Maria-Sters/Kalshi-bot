@@ -28,7 +28,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/phantom"]
+packages = ["src/phantom", "src/polymarket_swarm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
