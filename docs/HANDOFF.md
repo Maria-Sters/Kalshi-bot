@@ -1,4 +1,6 @@
-# Handoff — Sprint 5 Day 8 close: ALPHA-SOURCE VALIDATED on banked B-prefix data — verdict: BUILD lightweight trading layer
+# Handoff — Sprint 5 Day 9: B-prefix alpha FAILED out-of-sample (backtest +0.21 → live −0.04). 4th dead thesis; trading layer built + hard-disarmed, NEVER armed.
+
+> **Day 8's "BUILD" verdict was OVERTURNED by the Day 9 live OOS A/B.** See the **Sprint 5 Day 9** section immediately below the header. The original Day 8 narrative is retained further down for the record.
 
 > **Sprint 4 closed** (retrospective: [`docs/RETROS/sprint-4.md`](RETROS/sprint-4.md)). Tagged `sprint-4-complete` on `0600682`.
 >
@@ -26,10 +28,40 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-20 (Day 8: BUILD verdict → strategy-as-code → paper runner → 2 WALL-CLOCK runs. Run #1 caught a wide-spread negative-EV gate bug → max-spread fix (`f1393f7`). Run #2 confirmed the fix (28 trap rejections, 1 clean +EV win) + validated the 60s-BRTI-average settlement against real banked ticks (agrees with proxy). In-memory BRTI stream shipped (`8d30f8c`) → concurrent live true-settlement, no DuckDB lock. Settlement sources: proxy / Kalshi-result / live-BRTI-60s-avg. **Overnight-run prep:** shipped `scripts/launch_overnight_paper.ps1` (detached launcher) + hardened the runner's poll loop so a transient API error logs+continues instead of crashing a multi-hour session — the 30+-settled run is now a one-command operator launch. `--live` order placement is the only remaining build, gated behind that paper session.)
-**Last commit:** `b4f32bb` — `docs(handoff): wall-clock run #2 - spread fix confirmed + BRTI validated`
-**Branch state:** 94 commits ahead of `origin/main`
-**Tests:** 1215 passing, ruff clean
+**Last touched:** 2026-05-21 (Day 9: live OOS A/B overturned the Day 8 BUILD verdict — full detail in the Day 9 section directly below. B-prefix alpha is dead out-of-sample; diagnosis = "market is efficient, model adds no edge over the mid." The complete trading layer was built but hard-disarmed and **NEVER armed** — no capital risked.)
+**Last commit:** `4c4fe86` — `feat(scripts): add net-realized-USD row to the A/B comparator`
+**Branch state:** 1 commit ahead of `origin/main` (origin at `4c4fe86`)
+**Tests:** 1258 passing, ruff clean
+
+## Sprint 5 Day 9 (2026-05-21) — OOS A/B OVERTURNS THE BUILD VERDICT: B-prefix alpha is dead live
+
+The Day 8 BUILD verdict (+0.21 cap-weighted on the May 18-20 backtest) did **not** survive out-of-sample. Two detached paper sessions ran the live data path end-to-end (PAPER ONLY, no orders), settling on the true 60s-BRTI average:
+
+| Arm | settled (n) | win rate | cap-weighted | net |
+|---|---:|---:|---:|---:|
+| Control (dual-band) | 59 | 40.7% | **−0.044** | −$1.07 |
+| Treatment (30-60 min only) | 9 | 33.3% | **−0.31** | −$1.30 |
+
+Control's cap-weighted decayed monotonically as n grew: **+0.42 (n=11) → +0.14 (29) → +0.084 (34) → +0.039 (45) → −0.044 (59)** — the textbook signature of a backtest edge overfit to a 2-day window. Both arms below the arming bar; the live guard was **never armed**. Both runs were stopped after the diagnosis.
+
+### Root cause (`scripts/diagnose_decay.py`): the market is efficient; the model adds no edge
+
+- **The model is well-calibrated in aggregate:** mean implied P(YES) **0.223** ≈ realized settle-YES **0.220** (gap +0.002). So it is NOT overconfidence / σ-too-low — that entire class of fix is ruled out.
+- **But the edge-vs-market is non-predictive / inverted.** Split by the side the model took: YES bets — model implied **0.256** vs realized **0.133** (model far too high); NO bets — implied **0.188** vs realized **0.310** (too low). In BOTH directions the **market mid was the better estimator**. (The NO side was directionally right 69% but still lost — buy-NO payoff asymmetry + fees.)
+- **σ regime:** live mean σ 0.273 vs backtest 0.323 — live was calmer; minor, not the cause (calibration held regardless).
+- **Conclusion:** the public log-normal-vs-mid signal is fully arbitraged on B-prefix bins. The +0.21 backtest was the model's deviations happening to be right over one window. **Tuning (σ / drift / bands / edge) won't help — the model is already calibrated; the deviation it trades on is the dead part.** A real edge would require a different, non-public signal. This is the **4th exhausted Sprint-5 thesis** (Type 1, Type 2, passive arb, B-prefix alpha).
+
+### What shipped this arc (all PAPER / disarmed — no capital risked)
+
+| Commit | What |
+|---|---|
+| `8770108` | `LiveExecutionGuard` — the 4-gate money path (arm → human verdict → live breakers → RiskValidator). Hard-disarmed: no `paper_validation_passed.json` was ever written, so it cannot fire. |
+| `c068649` | `max_edge_cents` + `enable_short_band` gate knobs (opt-in; backtest sweep showed drop-short-band +0.21→+0.28, max-edge cap REJECTED). |
+| `8cb037c` | `--disable-short-band` paper-runner flag (default off) for the live A/B. |
+| `0ab6d8a`, `4c4fe86` | Read-only A/B comparator (reuses `analyze_paper_session` pairing; cannot write the arming token) + net-realized-USD row. |
+| (this commit) | `diagnose_decay.py` — calibration + σ-regime diagnostic that produced the root cause above. |
+
+The trading layer is code-complete but unarmed; **no `--live` order-placement path is wired into any runner.** Operator-safety pattern that held throughout: arming requires a human-written verdict artifact AND an explicit `--live` flag; neither exists.
 
 ## Wall-clock paper run #1 (2026-05-20 ~20:32-21:22 UTC) — loop verified + gate bug found
 
