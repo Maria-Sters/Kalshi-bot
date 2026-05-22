@@ -211,6 +211,12 @@ class SwarmConfig:
     """
 
     max_markets: int = 25
+    # API page size to SCAN for candidates. The binary/liquidity/band
+    # filters run client-side, so this must exceed max_markets (often by a
+    # lot) when the band is tight - the most-liquid markets are usually
+    # near-resolved longshots that the band drops. The engine slices the
+    # filtered survivors down to max_markets.
+    scan_limit: int = 200
     min_liquidity_usd: float = 5_000.0
     # Uncertainty band: only debate markets whose YES price sits in
     # [min_yes_price, max_yes_price]. Near-resolved longshots/locks (e.g.
@@ -230,3 +236,7 @@ class SwarmConfig:
                 f"invalid uncertainty band: "
                 f"[{self.min_yes_price}, {self.max_yes_price}]"
             )
+        if self.scan_limit < 1:
+            raise ValueError(f"scan_limit must be >= 1, got {self.scan_limit}")
+        if self.max_markets < 1:
+            raise ValueError(f"max_markets must be >= 1, got {self.max_markets}")

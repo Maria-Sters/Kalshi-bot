@@ -103,16 +103,23 @@ def test_run_once_passes_discovery_knobs_to_client() -> None:
         [_market("42")],
         config=SwarmConfig(
             min_yes_price=0.2, max_yes_price=0.8,
-            max_markets=7, min_liquidity_usd=3000.0,
+            max_markets=7, scan_limit=50, min_liquidity_usd=3000.0,
         ),
     )
     decisions = asyncio.run(engine.run_once())
     assert [d.market.market_id for d in decisions] == ["42"]
     call = engine.client.calls[0]  # type: ignore[attr-defined]
-    assert call["limit"] == 7
+    assert call["limit"] == 50  # scan_limit (page size), NOT max_markets
     assert call["min_liquidity_usd"] == 3000.0
     assert call["min_yes_price"] == 0.2
     assert call["max_yes_price"] == 0.8
+
+
+def test_run_once_slices_candidates_to_max_markets() -> None:
+    markets = [_market(str(i)) for i in range(5)]
+    engine = _engine(markets, config=SwarmConfig(max_markets=2, scan_limit=100))
+    decisions = asyncio.run(engine.run_once())
+    assert [d.market.market_id for d in decisions] == ["0", "1"]
 
 
 def test_run_once_empty_when_no_markets() -> None:

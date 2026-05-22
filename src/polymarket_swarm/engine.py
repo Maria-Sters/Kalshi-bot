@@ -85,18 +85,18 @@ class PolymarketSwarmEngine:
     async def run_once(self) -> list[SwarmDecision]:
         """Evaluate one batch of active markets and return the decisions.
 
-        Fetches up to `config.max_markets` active markets above
-        `config.min_liquidity_usd`, then evaluates each. Sequential by
-        design for the skeleton — concurrency (bounded `gather`) is a later
-        refinement once the leaf calls are real and rate limits matter.
+        Scans `config.scan_limit` active markets, applies the
+        liquidity/band filters client-side, then evaluates the top
+        `config.max_markets` survivors. Sequential by design — bounded
+        concurrency is a later refinement once rate limits matter.
         """
-        markets = await self.client.fetch_active_markets(
-            limit=self.config.max_markets,
+        candidates = await self.client.fetch_active_markets(
+            limit=self.config.scan_limit,
             min_liquidity_usd=self.config.min_liquidity_usd,
             min_yes_price=self.config.min_yes_price,
             max_yes_price=self.config.max_yes_price,
         )
         decisions: list[SwarmDecision] = []
-        for market in markets:
+        for market in candidates[: self.config.max_markets]:
             decisions.append(await self.evaluate_market(market))
         return decisions

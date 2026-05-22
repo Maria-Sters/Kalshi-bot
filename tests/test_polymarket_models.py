@@ -15,6 +15,15 @@ def test_swarm_config_default_uncertainty_band() -> None:
     c = SwarmConfig()
     assert c.min_yes_price == 0.15
     assert c.max_yes_price == 0.85
+    assert c.scan_limit == 200      # page size to scan, > max_markets
+    assert c.max_markets == 25
+
+
+def test_swarm_config_rejects_invalid_scan_and_max() -> None:
+    with pytest.raises(ValueError, match="scan_limit"):
+        SwarmConfig(scan_limit=0)
+    with pytest.raises(ValueError, match="max_markets"):
+        SwarmConfig(max_markets=0)
 
 
 def test_swarm_config_rejects_invalid_band() -> None:
