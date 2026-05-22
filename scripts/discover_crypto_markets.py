@@ -1,225 +1,237 @@
-"""Discover Kalshi crypto threshold markets (read-only, keyless).
+"""Short-term Kalshi crypto edge screen (all assets, 15-min + hourly).
 
-Step 1 of the longer-timeframe crypto value-trader. Kalshi's "Bitcoin/ETH price
-range" markets are SINGLE-SIDED THRESHOLD contracts: each market is either
-``strike_type=greater`` (YES iff settle >= ``floor_strike``) or
-``strike_type=less`` (YES iff settle <= ``cap_strike``). An *event* groups many
-strikes for one settlement time; a "range" view is the strip across strikes.
+Expands crypto discovery to every listed asset (BTC, ETH, XRP, SOL, DOGE, BNB,
+...), restricted to short frequencies (15-minute + hourly), and screens for
+markets where a log-normal model's implied probability diverges from the market
+price by more than a threshold AFTER Kalshi fees.
 
-Settlement = 60-second average of CF Benchmarks' BRTI vs the strike (per the
-market ``rules_primary``). Settled markets expose ``result`` + ``expiration_value``,
-so historical truth is REAL (not a Binance proxy) — the basis for an honest
-longer-horizon backtest later.
+*** READ BEFORE TRUSTING THE EDGE COLUMN ***
+We have shown the BTC 15M market is EFFICIENT (actual settlement tracks the
+traded price within ~1-3 points). On an efficient market, a large model-vs-market
+gap is almost always MODEL ERROR (a wrong short-horizon vol estimate / mis-timed
+close), not alpha. This is therefore a RESEARCH SCREEN, not a trade signal: the
+only honest arbiter is the real-settlement backtest (next step, using Kalshi's
+`result`/`expiration_value`). The plausible inefficiency lives in THIN ALTCOIN
+books, not BTC/ETH -- watch which assets actually surface.
 
-This lists OPEN crypto markets across the candidate series, derives each one's
-horizon from time-to-close (so a mislabeled series still classifies correctly),
-and reports the tradeable daily+ universe. Prices use Kalshi's ``_dollars``
-schema (0.27 == 27c == 27% implied).
+Model: threshold_implied_probability(spot, strike, seconds_to_close, vol) with
+realized vol from the trailing 60x1m Coinbase closes. Spot + candles from the
+Coinbase public API (api.binance.com geo-blocks US IPs); markets from Kalshi's
+public /markets endpoint. Read-only, keyless.
 
-Run (read-only, no API key needed):
+Run:
     uv run python scripts/discover_crypto_markets.py
-    uv run python scripts/discover_crypto_markets.py --min-liquidity 50 --horizons weekly,monthly
+    uv run python scripts/discover_crypto_markets.py --min-edge 0.10 --assets BTC,ETH,SOL
 """
 from __future__ import annotations
 
 import argparse
 import sys
 import time
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import httpx
 
-BASE_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
+from phantom.signals.realized_vol import realized_volatility
+from phantom.strategy.bin_probability import threshold_implied_probability
 
-# Confirmed + candidate crypto series roots. Horizon is derived from close_time,
-# not the ticker, so an unknown/mislabeled series still classifies correctly.
-DEFAULT_SERIES = [
-    "KXBTC", "KXBTCD", "KXBTCW", "KXBTCMAXY", "KXBTCY",
-    "KXETH", "KXETHD", "KXETHW", "KXETHMAXY", "KXETHY",
-    "KXSOL", "KXSOLD", "KXSOLW",
-]
-HORIZON_ORDER = ["intraday", "daily", "weekly", "monthly", "quarterly+"]
+KALSHI_MARKETS = "https://api.elections.kalshi.com/trade-api/v2/markets"
+# Coinbase, not Binance: api.binance.com geo-blocks US IPs (operator is US-East).
+COINBASE = "https://api.exchange.coinbase.com"
+
+# asset -> (coinbase_product, [kalshi series roots: 15-minute, hourly]).
+# BNB is intentionally absent: Coinbase (US) does not list it.
+ASSETS: dict[str, tuple[str, list[str]]] = {
+    "BTC": ("BTC-USD", ["KXBTC15M", "KXBTC"]),
+    "ETH": ("ETH-USD", ["KXETH15M", "KXETH"]),
+    "XRP": ("XRP-USD", ["KXXRP15M", "KXXRP"]),
+    "SOL": ("SOL-USD", ["KXSOL15M", "KXSOL"]),
+    "DOGE": ("DOGE-USD", ["KXDOGE15M", "KXDOGE"]),
+}
+MAX_SECONDS_TO_CLOSE = 5400  # enforce "15M/1H only": drop anything >90 min out
 
 
 @dataclass(slots=True)
-class CryptoMarket:
+class EdgeMarket:
+    asset: str
     ticker: str
-    series: str
-    title: str
-    sub_title: str
-    strike_type: str
-    strike_usd: float | None
-    close_time: str
-    days_to_close: float
-    horizon: str
+    freq: str
+    direction: str
+    strike: float
+    minutes_to_close: float
     yes_bid: float
     yes_ask: float
     open_interest: float
+    model_prob: float
+    action: str
+    edge_after_fees: float
 
 
-def _to_float(value: object) -> float:
+def _f(value: object) -> float:
     try:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0.0
 
 
-def _days_to_close(close_iso: str, now_s: float) -> float:
-    if not close_iso:
-        return 0.0
+def _fee_frac(price: float) -> float:
+    """Kalshi fee (7*p*(1-p) cents) expressed as a probability fraction."""
+    p = min(max(price, 0.01), 0.99)
+    return max(0.01, 7.0 * p * (1.0 - p)) / 100.0
+
+
+def fetch_spot_vol(client: httpx.Client, product: str) -> tuple[float, float] | None:
+    """Live spot + annualized realized vol (trailing 60x1m) from Coinbase public API."""
     try:
-        dt = datetime.fromisoformat(close_iso.replace("Z", "+00:00"))
-    except ValueError:
-        return 0.0
-    return (dt.timestamp() - now_s) / 86400.0
+        tick = client.get(f"{COINBASE}/products/{product}/ticker")
+        spot = float(tick.json()["price"])
+        candles = client.get(
+            f"{COINBASE}/products/{product}/candles",
+            params={"granularity": 60},
+        ).json()
+    except (httpx.HTTPError, KeyError, ValueError, TypeError):
+        return None
+    # Coinbase candles: [time, low, high, open, close, volume], newest-first.
+    closes = [float(c[4]) for c in candles if isinstance(c, list) and len(c) > 4]
+    closes.reverse()
+    closes = closes[-60:]
+    if len(closes) < 20 or spot <= 0:
+        return None
+    vol = realized_volatility(closes, interval_seconds=60, min_samples=20)
+    if not vol or vol <= 0:
+        return None
+    return spot, vol
 
 
-def _horizon(days: float) -> str:
-    if days < 1.0:
-        return "intraday"
-    if days < 2.0:
-        return "daily"
-    if days < 10.0:
-        return "weekly"
-    if days < 45.0:
-        return "monthly"
-    return "quarterly+"
-
-
-def _parse_market(m: dict, series: str, now_s: float) -> CryptoMarket:
-    strike_type = str(m.get("strike_type", ""))
-    raw_strike = m.get("floor_strike") if strike_type == "greater" else m.get("cap_strike")
-    days = _days_to_close(str(m.get("close_time", "")), now_s)
-    return CryptoMarket(
-        ticker=str(m.get("ticker", "")),
-        series=series,
-        title=str(m.get("title", "")).strip(),
-        sub_title=str(m.get("yes_sub_title", "")).strip(),
-        strike_type=strike_type,
-        strike_usd=_to_float(raw_strike) if raw_strike is not None else None,
-        close_time=str(m.get("close_time", "")),
-        days_to_close=days,
-        horizon=_horizon(days),
-        yes_bid=_to_float(m.get("yes_bid_dollars")),
-        yes_ask=_to_float(m.get("yes_ask_dollars")),
-        open_interest=_to_float(m.get("open_interest_fp")),
-    )
-
-
-def fetch_series(
-    client: httpx.Client, series: str, now_s: float, max_pages: int,
-) -> list[CryptoMarket]:
-    """Page through OPEN markets for one series (throttled, 429-aware)."""
-    out: list[CryptoMarket] = []
+def fetch_open_markets(client: httpx.Client, series: str) -> list[dict]:
+    """Fetch OPEN markets for one series (throttled, 429-aware, max 2 pages)."""
+    out: list[dict] = []
     cursor: str | None = None
     pages = 0
-    while pages < max_pages:
+    while pages < 2:
         params: dict[str, object] = {"series_ticker": series, "status": "open", "limit": 1000}
         if cursor:
             params["cursor"] = cursor
-        resp = client.get(BASE_URL, params=params)
-        if resp.status_code == 429:
+        r = client.get(KALSHI_MARKETS, params=params)
+        if r.status_code == 429:
             time.sleep(2.0)
             continue
-        if resp.status_code != 200:
+        if r.status_code != 200:
             break
-        data = resp.json()
-        markets = data.get("markets", [])
-        out.extend(_parse_market(m, series, now_s) for m in markets)
+        data = r.json()
+        ms = data.get("markets", [])
+        out.extend(ms)
         cursor = data.get("cursor")
         pages += 1
-        if not cursor or not markets:
+        if not cursor or not ms:
             break
         time.sleep(0.3)
     return out
 
 
-def _is_quoted(m: CryptoMarket, max_spread: float) -> bool:
-    """Tradeable iff it has a real two-sided quote with a sane spread."""
-    return m.yes_bid > 0.0 and m.yes_ask < 1.0 and (m.yes_ask - m.yes_bid) <= max_spread
+def _seconds_to_close(close_iso: str, now_s: float) -> float:
+    try:
+        dt = datetime.fromisoformat(close_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return -1.0
+    return dt.timestamp() - now_s
 
 
-def _report(
-    markets: list[CryptoMarket], *, max_spread: float, min_oi: float, horizons: set[str],
-) -> None:
-    by_horizon: dict[str, list[CryptoMarket]] = defaultdict(list)
-    for m in markets:
-        by_horizon[m.horizon].append(m)
-
-    print(f"\nDiscovered {len(markets)} open crypto markets across "
-          f"{len({m.series for m in markets})} series.\n")
-    print(f"{'horizon':11} {'total':>6} {'quoted':>7} {'series':>7}  example")
-    for h in HORIZON_ORDER:
-        ms = by_horizon.get(h, [])
-        if not ms:
-            continue
-        quoted = [m for m in ms if _is_quoted(m, max_spread)]
-        n_series = len({m.series for m in ms})
-        ex = max(ms, key=lambda m: m.open_interest)
-        print(f"{h:11} {len(ms):>6} {len(quoted):>7} {n_series:>7}  "
-              f"{ex.series} {ex.sub_title[:30]!r} ask={ex.yes_ask:.2f}")
-
-    print(f"\nTradeable (two-sided quote, spread<={max_spread:.2f}, OI>={min_oi:.0f}, "
-          f"horizons={sorted(horizons)}):")
-    tradeable = [
-        m for m in markets
-        if m.horizon in horizons and _is_quoted(m, max_spread) and m.open_interest >= min_oi
-    ]
-    tradeable.sort(key=lambda m: (-m.open_interest, m.days_to_close))
-    if not tradeable:
-        print("  (none — loosen --max-spread or --min-open-interest)")
-        return
-    for m in tradeable[:25]:
-        sign = ">=" if m.strike_type == "greater" else "<="
-        strike = f"{sign}${m.strike_usd:,.0f}" if m.strike_usd is not None else "?"
-        print(f"  {m.series:10} {m.horizon:10} {m.days_to_close:6.1f}d  "
-              f"{strike:>14}  bid/ask {m.yes_bid:.2f}/{m.yes_ask:.2f}  "
-              f"OI {m.open_interest:,.0f}")
-    if len(tradeable) > 25:
-        print(f"  ... and {len(tradeable) - 25} more")
+def score(asset: str, m: dict, spot: float, vol: float, now_s: float) -> EdgeMarket | None:
+    """Score one market: model prob vs market price, fee-adjusted, both sides."""
+    s2c = _seconds_to_close(str(m.get("close_time", "")), now_s)
+    if not 0 < s2c <= MAX_SECONDS_TO_CLOSE:
+        return None
+    strike_type = str(m.get("strike_type", ""))
+    if strike_type == "greater":
+        direction, raw_strike = "above", m.get("floor_strike")
+    elif strike_type == "less":
+        direction, raw_strike = "below", m.get("cap_strike")
+    else:
+        return None
+    if raw_strike is None:
+        return None
+    yes_bid, yes_ask = _f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars"))
+    model_p = threshold_implied_probability(
+        spot=spot, threshold=float(raw_strike), seconds_to_close=s2c,
+        annualized_vol=vol, direction=direction,
+    )
+    # Buy YES: pay yes_ask, win 1 if YES. Buy NO: pay (1 - yes_bid), win 1 if NO.
+    yes_edge = (model_p - yes_ask - _fee_frac(yes_ask)) if yes_ask > 0 else -1.0
+    no_edge = (yes_bid - model_p - _fee_frac(1.0 - yes_bid)) if yes_bid > 0 else -1.0
+    action, edge = ("BUY_YES", yes_edge) if yes_edge >= no_edge else ("BUY_NO", no_edge)
+    return EdgeMarket(
+        asset=asset, ticker=str(m.get("ticker", "")),
+        freq=("15M" if "15M" in str(m.get("ticker", "")) else "1H"),
+        direction=direction, strike=float(raw_strike),
+        minutes_to_close=s2c / 60.0, yes_bid=yes_bid, yes_ask=yes_ask,
+        open_interest=_f(m.get("open_interest_fp")), model_prob=model_p,
+        action=action, edge_after_fees=edge,
+    )
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Discover Kalshi crypto threshold markets.")
-    p.add_argument("--series", default=",".join(DEFAULT_SERIES),
-                   help="Comma-separated series roots to scan.")
-    p.add_argument("--max-spread", type=float, default=0.10,
-                   help="Max yes ask-bid spread for the tradeable list (default 0.10).")
+    p = argparse.ArgumentParser(description="Short-term crypto edge screen (research, not signal).")
+    p.add_argument("--assets", default=",".join(ASSETS),
+                   help="Comma-separated assets to scan.")
+    p.add_argument("--min-edge", type=float, default=0.08,
+                   help="Min fee-adjusted edge to surface (default 0.08).")
     p.add_argument("--min-open-interest", type=float, default=0.0,
-                   help="Min open interest for the tradeable list (default 0).")
-    p.add_argument("--horizons", default="daily,weekly,monthly,quarterly+",
-                   help="Comma-separated horizons to include as tradeable.")
-    p.add_argument("--max-pages", type=int, default=2,
-                   help="Max 1000-market pages per series (default 2).")
+                   help="Min open interest to surface (default 0).")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    series_list = [s.strip() for s in args.series.split(",") if s.strip()]
-    horizons = {h.strip() for h in args.horizons.split(",") if h.strip()}
+    assets = [a.strip().upper() for a in args.assets.split(",") if a.strip()]
     now_s = datetime.now(UTC).timestamp()
+    surfaced: list[EdgeMarket] = []
+    scanned = 0
 
-    all_markets: list[CryptoMarket] = []
-    with httpx.Client(
-        timeout=20.0, headers={"User-Agent": "phantom-copy/discovery"},
-    ) as client:
-        for i, series in enumerate(series_list):
-            if i:
-                time.sleep(0.4)
-            found = fetch_series(client, series, now_s, args.max_pages)
-            if found:
-                print(f"  {series}: {len(found)} open", file=sys.stderr)
-            all_markets.extend(found)
+    with httpx.Client(timeout=20.0, headers={"User-Agent": "phantom-copy/screen"}) as cl:
+        for asset in assets:
+            if asset not in ASSETS:
+                print(f"  {asset}: unknown, skipping", file=sys.stderr)
+                continue
+            product, series_list = ASSETS[asset]
+            sv = fetch_spot_vol(cl, product)
+            if sv is None:
+                print(f"  {asset}: no spot/vol from Coinbase ({product})", file=sys.stderr)
+                continue
+            spot, vol = sv
+            n_asset = 0
+            for series in series_list:
+                for m in fetch_open_markets(cl, series):
+                    em = score(asset, m, spot, vol, now_s)
+                    if em is None:
+                        continue
+                    scanned += 1
+                    n_asset += 1
+                    if (em.edge_after_fees >= args.min_edge
+                            and em.open_interest >= args.min_open_interest):
+                        surfaced.append(em)
+                time.sleep(0.3)
+            print(f"  {asset}: spot={spot:,.2f} vol={vol:.0%} mkts={n_asset}",
+                  file=sys.stderr)
+            time.sleep(0.3)
 
-    if not all_markets:
-        print("No open crypto markets found (rate-limited or series changed).",
-              file=sys.stderr)
-        return 1
-    _report(all_markets, max_spread=args.max_spread,
-            min_oi=args.min_open_interest, horizons=horizons)
+    print(f"\nScanned {scanned} short-term (<=90min) crypto markets across {len(assets)} assets.")
+    print(f"Surfaced {len(surfaced)} with fee-adjusted edge >= {args.min_edge:.0%}.")
+    print("\n*** SCREEN, NOT SIGNAL: on efficient markets a big edge is MODEL ERROR")
+    print("*** (bad vol estimate), not alpha. Only the real-settlement backtest can")
+    print("*** confirm. Watch whether thin ALTCOINS dominate (plausible) vs BTC/ETH")
+    print("*** (model error). Validate before any capital.\n")
+    surfaced.sort(key=lambda e: (-e.open_interest, -e.edge_after_fees))
+    print(f"{'asset':5} {'freq':4} {'dir':5} {'strike':>13} {'min':>4} "
+          f"{'price':>5} {'model':>6} {'edge':>6} {'OI':>9}  action")
+    for e in surfaced[:30]:
+        price = e.yes_ask if e.action == "BUY_YES" else 1.0 - e.yes_bid
+        print(f"{e.asset:5} {e.freq:4} {e.direction:5} ${e.strike:>12,.0f} "
+              f"{e.minutes_to_close:>4.0f} {price:>5.2f} {e.model_prob:>6.2f} "
+              f"{e.edge_after_fees:>+6.2f} {e.open_interest:>9,.0f}  {e.action}")
+    if not surfaced:
+        print("(none surfaced — which is the efficient-market null result)")
     return 0
 
 
