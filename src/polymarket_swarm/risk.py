@@ -2,21 +2,23 @@
 
 The `RiskManager` does two things:
 
-  1. Synthesize a single calibrated Bayesian P(YES) from the Bull/Bear
-     transcript (an LLM call — SCAFFOLD: not wired yet).
+  1. Adjudicate the Bull/Bear transcript into one calibrated Bayesian
+     P(YES) via a neutral-adjudicator LLM prompt. The logic lives here
+     against the `LLMClient` protocol; the concrete Anthropic adapter is
+     deferred and fake-driven in tests.
   2. Turn that probability + the live market price into a concrete
-     position: edge, Kelly fraction, and a USD stake (pure math — these
-     ARE implemented, since they're deterministic and central to the
-     data flow under review).
+     position: edge, Kelly fraction, and a USD stake (pure, deterministic).
 
-Splitting it this way keeps the only un-implemented part the LLM
-synthesis; the sizing is real, testable, and reviewable now.
+A malformed adjudication falls back to the market prior, which sizes to a
+PASS - so a bad LLM reply never invents an edge.
 """
 from __future__ import annotations
 
+import re
 from typing import Protocol
 
 from polymarket_swarm.models import (
+    AnalystArgument,
     DebateTranscript,
     MarketContext,
     RiskAssessment,
@@ -36,6 +38,41 @@ class LLMClient(Protocol):
 def _clamp01(x: float) -> float:
     """Clamp a probability/price into [0, 1]."""
     return max(0.0, min(1.0, x))
+
+
+_NUMBER_RE = re.compile(r"[-+]?\d*\.?\d+")
+
+ADJUDICATOR_RESPONSE_FORMAT = (
+    "Respond in EXACTLY this format and nothing else:\n"
+    "PROBABILITY: <calibrated P(YES) as a decimal in 0..1>\n"
+    "RATIONALE: <one or two sentences>\n"
+)
+
+
+def parse_adjudication(text: str, *, default_probability: float) -> tuple[float, str]:
+    """Parse the adjudicator reply into `(probability, rationale)`.
+
+    Deterministic + tolerant: PROBABILITY is clamped to [0, 1]; if it is
+    missing or unparseable the probability falls back to
+    `default_probability` (pass the market prior, so a malformed reply
+    yields zero edge -> PASS). RATIONALE is the text after the label.
+    """
+    probability = default_probability
+    rationale = ""
+    for line in text.splitlines():
+        prob_match = re.match(r"^\s*PROBABILITY\s*:(.*)$", line, re.IGNORECASE)
+        if prob_match:
+            num = _NUMBER_RE.search(prob_match.group(1))
+            if num is not None:
+                try:
+                    probability = float(num.group())
+                except ValueError:
+                    pass
+            continue
+        rat_match = re.match(r"^\s*RATIONALE\s*:(.*)$", line, re.IGNORECASE)
+        if rat_match:
+            rationale = rat_match.group(1).strip()
+    return _clamp01(probability), rationale
 
 
 def _kelly_long(probability: float, cost: float) -> float:
@@ -129,24 +166,69 @@ class RiskManager:
     ) -> RiskAssessment:
         """Produce the full risk verdict for one market.
 
-        Synthesizes the final probability from the transcript (LLM) and then
+        Adjudicates the transcript into a calibrated P(YES) (LLM) and then
         sizes the position deterministically via `build_assessment`.
         """
-        final_probability = await self._synthesize_probability(context, transcript)
-        rationale = ""  # the implemented synthesis will return this too
-        return self.build_assessment(context, final_probability, rationale=rationale)
+        probability, rationale = await self._adjudicate(context, transcript)
+        return self.build_assessment(context, probability, rationale=rationale)
 
-    async def _synthesize_probability(
+    async def _adjudicate(
         self, context: MarketContext, transcript: DebateTranscript
-    ) -> float:
-        """Collapse the Bull/Bear debate into one calibrated P(YES).
+    ) -> tuple[float, str]:
+        """Collapse the Bull/Bear debate into one calibrated P(YES) + rationale.
 
-        The implementation will prompt the LLM as a neutral adjudicator —
-        weighing each persona's argument, evidence quality, and stated
-        confidence against the market prior — and return a probability in
-        [0, 1]. SCAFFOLD: not wired yet.
+        Prompts the LLM as a neutral adjudicator: weigh each side by evidence
+        quality and logic (NOT stated confidence) against the market prior,
+        updating only as far as the evidence justifies. Parsing falls back to
+        the market prior on a malformed reply. Raises if no LLM is set.
         """
-        raise NotImplementedError("Sprint 6 scaffold: probability synthesis not wired yet")
+        if self.llm is None:
+            raise RuntimeError("RiskManager requires an LLMClient to adjudicate")
+        reply = await self.llm.complete(
+            system=self._adjudicator_system_prompt(),
+            prompt=self._adjudicator_prompt(context, transcript),
+        )
+        return parse_adjudication(reply, default_probability=context.market.yes_price)
+
+    def _adjudicator_system_prompt(self) -> str:
+        """Neutral-adjudicator mandate + the required output format."""
+        return (
+            "You are a neutral risk adjudicator for a binary prediction market. "
+            "A Bull and a Bear analyst have debated it. Weigh their arguments by "
+            "EVIDENCE QUALITY and logical soundness - not by their stated "
+            "confidence - against the market-implied prior, and update from that "
+            "prior only as far as the evidence justifies (stay well-calibrated; "
+            "avoid overconfidence). Output a single calibrated P(YES).\n\n"
+            + ADJUDICATOR_RESPONSE_FORMAT
+        )
+
+    def _adjudicator_prompt(
+        self, context: MarketContext, transcript: DebateTranscript
+    ) -> str:
+        """Present the market prior + both final arguments to adjudicate."""
+        market = context.market
+        rounds = len(transcript.exchanges) or 1
+        lines = [
+            f"MARKET: {market.question}",
+            f"MARKET PRIOR (implied P(YES)): {market.yes_price:.3f}",
+            "",
+            f"DEBATE - final positions after {rounds} round(s):",
+            self._format_argument("BULL", transcript.bull),
+            self._format_argument("BEAR", transcript.bear),
+            "",
+            "Give your calibrated probability in the required format.",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_argument(label: str, argument: AnalystArgument) -> str:
+        points = "; ".join(argument.key_points) or "(none)"
+        return (
+            f"{label}: P(YES)={argument.estimated_probability:.3f} "
+            f"(self-confidence {argument.confidence:.2f})\n"
+            f"  thesis: {argument.thesis}\n"
+            f"  points: {points}"
+        )
 
     def build_assessment(
         self,
