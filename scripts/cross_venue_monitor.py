@@ -1,48 +1,51 @@
-"""Cross-venue monitor with AUTO-DISCOVERY: unified Kalshi + Polymarket view for judgment.
+"""Cross-venue monitor: unified Kalshi + Polymarket view, manual or SHADOW-PIPELINE.
 
-Not an auto-trader. This project proved (7 ways, zero live capital lost) that no systematic
-retail edge exists on these venues, so this tool does the honest opposite of pretending
-otherwise: it surfaces where the two venues DISAGREE on identical-settlement markets and
-hands the decision to YOU. A divergence is a LEAD to judge (real mispricing? basis risk?
-stale/thin quote?), never an auto-trade.
+Not an auto-trader. This project proved (7 ways, zero live capital lost) that no
+systematic retail edge exists on these venues, so this tool surfaces where the two
+venues DISAGREE on identical-settlement markets and hands the decision to YOU.
 
-AUTO-DISCOVERY (the free alternative to paid "entity resolution"): identical-settlement
-multi-candidate events are FINGERPRINTED by their outcome names. We pull both venues' full
-event lists (with nested bid/ask) in bulk and match a Kalshi event to a Polymarket event by:
-  1. candidate-name OVERLAP (>= --min-overlap shared last names), AND
-  2. title-token overlap (>= --min-title-overlap shared role/office words) -- so we don't
-     confuse "Democratic NOMINEE" with "Presidential WINNER" (same people, different bet).
+Two modes:
+  * one-shot (default): auto-discover overlapping events by candidate fingerprint,
+    print divergences ranked as LEADS to judge.
+  * --loop (shadow pipeline): every --interval seconds, scan; for each NEW lead above
+    --min-gap, ask the local LLM (legal_guard) whether the two contracts truly settle
+    identically (advisory basis-risk screen), and hand "clean" ones to the SHADOW
+    router (auto_router) which LOGS the intended two-leg trade + a hypothetical-PnL
+    ledger. It NEVER sends an order (LIVE_AUTOMATION_ENABLED=False, and there is no
+    Polymarket executor). The shadow ledger is the honest, capital-free way to find
+    out whether the edge is real in live conditions before anyone discusses arming.
 
-Three trust guardrails learned from real output:
-  - real-quote filter: a leg counts only if bid>0, ask<1, spread<=--max-spread (kills the
-    0.00/1.00 empty-book quotes that fake a 50c "price").
-  - title disambiguation (above): stops same-people-different-question false matches.
-  - stale skip: drop pairs already past resolution.
+AUTO-DISCOVERY: identical-settlement multi-candidate events are fingerprinted by their
+outcome names; we match a Kalshi event to a Polymarket event by candidate-name overlap
+AND title-token overlap (so "nominee" != "winner"). Guardrails: real-quote filter
+(no empty 0/1 books), stale skip.
 
 Run:
     uv run python scripts/cross_venue_monitor.py
-    uv run python scripts/cross_venue_monitor.py --min-gap 0.03 --kalshi-pages 20
+    uv run python scripts/cross_venue_monitor.py --loop --interval 30
+    uv run python scripts/cross_venue_monitor.py --loop --cycles 1 --no-guard   # plumbing test
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
+
+from phantom.execution.auto_router import Divergence, ShadowRouter
+from phantom.intelligence.legal_guard import BasisRiskAssessment, assess_basis_risk
 
 KAL = "https://api.elections.kalshi.com/trade-api/v2"
 GAM = "https://gamma-api.polymarket.com"
 KAL_CATEGORIES = {"Politics", "Elections"}
-# Stripped when extracting a candidate's match key (we want the person's surname).
 _CAND_STOP = {"will", "win", "wins", "the", "be", "next", "2024", "2025", "2026", "2027",
               "2028", "governor", "senator", "senate", "election", "presidential", "primary",
               "race", "of", "democratic", "republican", "nomination", "nominee", "party",
               "for", "us", "winner", "who", "house", "control", "mayor", "mayoral"}
-# Stripped when extracting title tokens; ROLE words (nominee/winner/president/...) are KEPT
-# on purpose -- they are exactly what distinguishes one bet from another on the same people.
 _TITLE_STOP = {"will", "the", "be", "next", "of", "for", "in", "by", "to", "who", "a", "an",
                "and", "at", "is"}
 
@@ -77,7 +80,6 @@ def iso_ms(iso: object) -> float | None:
 
 
 def real_quote(b: float | None, a: float | None, max_spread: float) -> bool:
-    """A genuine two-sided market (not an empty 0/1 book or an illiquid wide spread)."""
     return (b is not None and a is not None and b > 0.0 and a < 1.0
             and a >= b and (a - b) <= max_spread)
 
@@ -94,6 +96,7 @@ def ba(b: float | None, a: float | None) -> str:
 
 
 def fetch_kalshi_events(cl: httpx.Client, max_pages: int) -> list[dict]:
+    """Open Kalshi multi-candidate events in target categories; cands carry rules text."""
     out: list[dict] = []
     cursor = None
     for _ in range(max_pages):
@@ -116,7 +119,7 @@ def fetch_kalshi_events(cl: httpx.Client, max_pages: int) -> list[dict]:
                 kb, ka = f(m.get("yes_bid_dollars")), f(m.get("yes_ask_dollars"))
                 if not nm or (kb is None and ka is None):
                     continue
-                cands[key_name(nm)] = (asc(nm), kb, ka)
+                cands[key_name(nm)] = (asc(nm), kb, ka, asc(m.get("rules_primary") or ""))
                 close_ms = iso_ms(m.get("close_time")) or close_ms
             if len(cands) >= 4:
                 out.append({"title": asc(e.get("title")), "res_ms": close_ms, "cands": cands})
@@ -138,7 +141,7 @@ def fetch_pm_events(cl: httpx.Client, limit: int = 500) -> list[dict]:
             pb, pa = f(m.get("bestBid")), f(m.get("bestAsk"))
             if not label or (pb is None and pa is None):
                 continue
-            cands[key_name(label)] = (asc(label), pb, pa)
+            cands[key_name(label)] = (asc(label), pb, pa, asc(m.get("description") or ""))
         if len(cands) >= 4:
             out.append({"title": asc(e.get("title")), "res_ms": iso_ms(e.get("endDate")),
                         "cands": cands})
@@ -147,8 +150,6 @@ def fetch_pm_events(cl: httpx.Client, limit: int = 500) -> list[dict]:
 
 def auto_pairs(kal_events: list[dict], pm_events: list[dict],
                min_overlap: int, min_title: int) -> list[tuple]:
-    """Match by candidate overlap, then pick the Kalshi event whose TITLE best matches
-    (so 'nominee' pairs with 'nominee', not 'winner'). Self-validating, no paid API."""
     pairs = []
     for pe in pm_events:
         pk, ptt = set(pe["cands"]), title_tokens(pe["title"])
@@ -167,76 +168,121 @@ def auto_pairs(kal_events: list[dict], pm_events: list[dict],
     return pairs
 
 
-def analyze(pairs: list[tuple], min_gap: float, top: int, max_spread: float) -> None:
-    now = datetime.now(timezone.utc).timestamp() * 1000
-    leads: list[tuple] = []
-    pairs.sort(key=lambda p: (p[1] is None, p[1] or 0))
-    for label, res_ms, kal, pm, ov in pairs:
+def _collect_leads(pairs: list[tuple], min_gap: float, max_spread: float) -> list[tuple]:
+    """Real-quote, non-stale divergences >= min_gap, newest-first by gap size."""
+    now = datetime.now(UTC).timestamp() * 1000
+    leads = []
+    for label, res_ms, kal, pm, _ov in pairs:
         days = (res_ms - now) / 86_400_000 if res_ms else None
         if days is not None and days < -1:
-            continue  # already resolved / stale
-        rows = []
+            continue
         for k in set(kal) & set(pm):
-            knm, kb, ka = kal[k]
-            _, pb, pa = pm[k]
+            knm, kb, ka, krules = kal[k]
+            _, pb, pa, prules = pm[k]
             km, pmid = mid(kb, ka), mid(pb, pa)
-            if km is None or pmid is None:
+            if km is None or pmid is None or not real_quote(kb, ka, max_spread) \
+                    or not real_quote(pb, pa, max_spread):
                 continue
             gap = km - pmid
-            ok = real_quote(kb, ka, max_spread) and real_quote(pb, pa, max_spread)
-            rows.append((gap, knm, kb, ka, pb, pa, ok))
-            if ok:
-                leads.append((abs(gap), gap, label, knm, km, pmid, days))
-        if not rows:
-            continue
-        rows.sort(key=lambda r: (not r[6], -abs(r[0])))  # real quotes first, then by gap
-        dstr = f"~{days:.0f}d" if days is not None else "?"
-        print(f"\n=== {label[:48]}  | resolves {dstr} | {len(rows)} shared (overlap {ov}) ===")
-        for gap, knm, kb, ka, pb, pa, ok in rows[:top]:
-            flag = ("  <--" if abs(gap) >= min_gap else "") if ok else "  (thin/empty)"
-            print(f"  {knm[:16]:16s} K {ba(kb, ka):>11s}  PM {ba(pb, pa):>11s}  "
-                  f"gap {gap:+.3f}{flag}")
+            if abs(gap) >= min_gap:
+                leads.append((abs(gap), label, knm, kb, ka, pb, pa, days, krules, prules))
+    leads.sort(reverse=True, key=lambda x: x[0])
+    return leads
 
-    leads.sort(reverse=True)
-    print("\n===== BIGGEST CROSS-VENUE DIVERGENCES (real two-sided quotes; leads to JUDGE) =====")
+
+def analyze(pairs: list[tuple], min_gap: float, top: int, max_spread: float) -> None:
+    leads = _collect_leads(pairs, min_gap, max_spread)
+    print("\n===== CROSS-VENUE DIVERGENCES (real two-sided quotes; leads to JUDGE) =====")
     print(f"  {'event':30s} {'outcome':14s} {'Kalshi':>7s} {'PM':>7s} {'gap':>7s} {'resolves':>9s}")
-    shown = 0
-    for ad, gap, label, knm, km, pmid, days in leads:
-        if ad < min_gap or shown >= 15:
-            break
+    for _ag, label, knm, kb, ka, pb, pa, days, _kr, _pr in leads[:15]:
+        km, pmid = mid(kb, ka), mid(pb, pa)
         dstr = f"~{days:.0f}d" if days is not None else "?"
-        print(f"  {label[:30]:30s} {knm[:14]:14s} {km:7.3f} {pmid:7.3f} {gap:+7.3f} {dstr:>9s}")
-        shown += 1
-    if not shown:
-        print("  (none above threshold -- venues agree where they overlap with real quotes)")
-    print("\nEach divergence is a LEAD. Before acting: (1) do both venues settle on the SAME "
-          "criteria? (2) real depth behind the quote? (3) stale? Your judgment decides.")
+        print(f"  {label[:30]:30s} {knm[:14]:14s} {km:7.3f} {pmid:7.3f} "
+              f"{km - pmid:+7.3f} {dstr:>9s}")
+    if not leads:
+        print("  (none -- venues agree where they overlap with real quotes)")
+    print("\nEach divergence is a LEAD. Before acting: same settlement criteria? real "
+          "depth? stale? Your judgment decides.")
+
+
+def run_cycle(args: argparse.Namespace, router: ShadowRouter,
+              assessed: dict[tuple, BasisRiskAssessment], cycle: int) -> None:
+    with httpx.Client(timeout=30.0, headers={"User-Agent": "phantom-copy/monitor"}) as cl:
+        kal_events = fetch_kalshi_events(cl, args.kalshi_pages)
+        pm_events = fetch_pm_events(cl)
+    pairs = auto_pairs(kal_events, pm_events, args.min_overlap, args.min_title_overlap)
+    leads = _collect_leads(pairs, args.min_gap, args.max_spread)
+    n_assess = n_new = 0
+    for _ag, label, knm, kb, ka, pb, pa, days, krules, prules in leads:
+        keyid = (label, knm)
+        if keyid in assessed:
+            continue
+        if args.guard:
+            if n_assess >= args.max_assess:
+                continue  # respect per-cycle LLM budget; assess next cycle
+            a = assess_basis_risk(krules or f"{label}: {knm}",
+                                  prules or f"{label}: {knm}", model=args.model)
+            n_assess += 1
+        else:  # plumbing test only -- bypasses the advisory screen (still shadow/log)
+            a = BasisRiskAssessment(False, 1.0, "guard disabled (plumbing test)", ok=True)
+        assessed[keyid] = a
+        n_new += 1
+        router.evaluate(Divergence(label, knm, kb, ka, pb, pa, days,
+                                   a.basis_risk, a.confidence, a.ok))
+    print(f"[cycle {cycle}] pairs={len(pairs)} leads={len(leads)} new={n_new} "
+          f"llm_calls={n_assess} | shadow_trades={router.n_trades} "
+          f"hypothetical_pnl=${router.cum_pnl:+.3f} (UPPER BOUND -> {router.ledger_path})")
+
+
+async def run_loop(args: argparse.Namespace) -> None:
+    router = ShadowRouter(max_capital_usd=args.max_capital, min_net_edge=args.min_net_edge,
+                          min_confidence=args.min_confidence)
+    assessed: dict[tuple, BasisRiskAssessment] = {}
+    print(f"SHADOW pipeline: interval={args.interval}s guard={args.guard} "
+          f"model={args.model} | LOG-ONLY, never fires.", file=sys.stderr)
+    cycle = 0
+    while True:
+        cycle += 1
+        await asyncio.to_thread(run_cycle, args, router, assessed, cycle)
+        if args.cycles and cycle >= args.cycles:
+            break
+        await asyncio.sleep(args.interval)
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Auto-discovering Kalshi<->Polymarket monitor.")
     p.add_argument("--min-gap", type=float, default=0.02)
-    p.add_argument("--top", type=int, default=6)
-    p.add_argument("--min-overlap", type=int, default=4,
-                   help="Shared candidate names to confirm a Kalshi<->PM match.")
-    p.add_argument("--min-title-overlap", type=int, default=2,
-                   help="Shared title words required (disambiguates nominee vs winner etc.).")
-    p.add_argument("--max-spread", type=float, default=0.20,
-                   help="Max bid-ask spread for a quote to count as a real market.")
+    p.add_argument("--top", type=int, default=15)
+    p.add_argument("--min-overlap", type=int, default=4)
+    p.add_argument("--min-title-overlap", type=int, default=2)
+    p.add_argument("--max-spread", type=float, default=0.20)
     p.add_argument("--kalshi-pages", type=int, default=15)
+    # shadow-pipeline flags
+    p.add_argument("--loop", action="store_true", help="Run the continuous shadow pipeline.")
+    p.add_argument("--interval", type=float, default=30.0, help="Seconds between cycles.")
+    p.add_argument("--cycles", type=int, default=0, help="Stop after N cycles (0 = forever).")
+    p.add_argument("--no-guard", dest="guard", action="store_false",
+                   help="Bypass the LLM basis-risk screen (plumbing test only).")
+    p.add_argument("--max-assess", type=int, default=3, help="Max LLM calls per cycle.")
+    p.add_argument("--model", default="llama3.1:latest",
+                   help="Ollama model for the basis-risk screen (qwen2.5:32b too slow on CPU).")
+    p.add_argument("--max-capital", type=float, default=10.0, help="Shadow $ per trade.")
+    p.add_argument("--min-net-edge", type=float, default=0.01)
+    p.add_argument("--min-confidence", type=float, default=0.70)
     args = p.parse_args(argv)
 
+    if args.loop:
+        asyncio.run(run_loop(args))
+        return 0
     with httpx.Client(timeout=30.0, headers={"User-Agent": "phantom-copy/monitor"}) as cl:
         print("Auto-discovering overlapping Kalshi<->Polymarket events...", file=sys.stderr)
         kal_events = fetch_kalshi_events(cl, args.kalshi_pages)
         pm_events = fetch_pm_events(cl)
     pairs = auto_pairs(kal_events, pm_events, args.min_overlap, args.min_title_overlap)
-    print(f"Scanned {len(kal_events)} Kalshi + {len(pm_events)} PM multi-candidate events; "
+    print(f"Scanned {len(kal_events)} Kalshi + {len(pm_events)} PM events; "
           f"auto-matched {len(pairs)} identical-settlement pairs.")
-    if not pairs:
-        print("No overlaps. Try --kalshi-pages 25, --min-overlap 3, or --min-title-overlap 1.")
-        return 0
-    analyze(pairs, args.min_gap, args.top, args.max_spread)
+    if pairs:
+        analyze(pairs, args.min_gap, args.top, args.max_spread)
     return 0
 
 
