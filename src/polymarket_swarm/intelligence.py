@@ -6,8 +6,10 @@ The backend is abstracted behind the `SearchProvider` protocol so the
 gatherer is provider-agnostic and the concrete adapter can be swapped or
 mocked freely.
 
-SCAFFOLD ONLY (Sprint 6): `gather` and the query builder raise
-`NotImplementedError`; no provider is called.
+The gatherer logic (query construction + result packaging) is implemented
+and tested against the `SearchProvider` protocol; only a concrete vendor
+adapter (`TavilyProvider` / `PerplexityProvider`) is deferred until a key is
+chosen. `gather` therefore requires a provider to be supplied.
 """
 from __future__ import annotations
 
@@ -57,18 +59,34 @@ class IntelligenceGatherer:
     def build_query(self, market: BinaryMarket) -> str:
         """Derive a search query from the market question.
 
-        The real version will normalize the question, surface key entities,
-        and add recency hints (e.g. the resolution date) so the provider
-        returns decision-relevant, time-bounded results.
+        v1 uses the question with collapsed whitespace and the trailing '?'
+        removed — already a strong query, since prediction-market questions
+        read like search queries ("Will the U.S. invade Iran before 2027?").
+        Entity extraction and recency hints (e.g. the resolution date) are a
+        future, possibly LLM-assisted, refinement.
         """
-        raise NotImplementedError("Sprint 6 scaffold: query construction not wired yet")
+        return " ".join(market.question.split()).rstrip("?").strip()
 
     async def gather(self, market: BinaryMarket) -> MarketIntelligence:
         """Gather real-time context for `market`.
 
-        Builds a query, calls the provider, and returns a populated
-        `MarketIntelligence` (query + sources + optional summary). Must not
-        raise on an empty result set — it returns intelligence with no
-        sources so the swarm can still note the absence of signal.
+        Builds a query, calls the configured `SearchProvider`, and packages
+        the hits as `MarketIntelligence`. Does NOT raise on an empty result
+        set (returns intelligence with no sources, so the swarm can note the
+        absence of signal). Raises `RuntimeError` if no provider is set — the
+        gatherer is provider-agnostic but cannot run without one.
+
+        `summary` is left empty here; LLM condensation of the sources is a
+        later step.
         """
-        raise NotImplementedError("Sprint 6 scaffold: provider call not wired yet")
+        if self.provider is None:
+            raise RuntimeError("IntelligenceGatherer requires a SearchProvider")
+        query = self.build_query(market)
+        results = await self.provider.search(query, max_results=self.max_results)
+        return MarketIntelligence(
+            market_id=market.market_id,
+            query=query,
+            summary="",
+            sources=tuple(results),
+            provider=type(self.provider).__name__,
+        )
