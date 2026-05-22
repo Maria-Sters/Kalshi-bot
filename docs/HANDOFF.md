@@ -30,12 +30,12 @@
 >  - **(b) PRIMARY: probe KXBTC B-prefix range bins.** These are the natural Kalshi-native neighbor to T-prefix and KXBTC15M. Structure: per hour, multiple bins (e.g., 90000–90250, 90250–90500, …); only one bin wins. Volume distributes across bins by proximity to spot. Hypothesis: multi-bin layout fragments liquidity → individual bins less efficient → spread / external-margin edges might survive.
 >  - **(c) SECONDARY: consensus-external as the signal.** With banked Binance + Coinbase data and the `lookup_consensus_at` primitive, we can compute "external-implied probability for each B-prefix bin" and compare to market price. Edge = bins where market significantly underprices the external-implied probability.
 
-**Last touched:** 2026-05-21 (Sprint 6: scaffolded + fully built the Polymarket LLM-swarm pipeline — see the Sprint 6 section directly below. End-to-end runnable on a free/keyless stack; validated live up to the local LLM. MCP server for Hermes Agent is the next integration.)
-**Last commit:** `6730a52` — `feat(scripts): run_swarm entry point + scan_limit discovery fix`
-**Branch state:** in sync with `origin/main` (pushed through `6730a52`)
-**Tests:** 1320 passing, ruff clean
+**Last touched:** 2026-05-22 (Sprint 6 operator validation: first real local-LLM runs on Ollama — llama3 then phi3. The adjudicator stays **calibrated** (small evidence-proportioned updates, no wild swings — the anti-Kalshi-failure); all decisions PASS so far with small **positive** edges → a possible Bull-lean under investigation. MCP server + Hermes integration guide shipped; wide-survey + edge-distribution CSV added to diagnose the lean across pooled runs. See the Sprint 6 section below.)
+**Last commit:** `e411819` — `feat(scripts): run_swarm wide-survey defaults + edge-distribution log`
+**Branch state:** in sync with `origin/main` (pushed through `e411819`)
+**Tests:** 1328 passing, ruff clean
 
-## Sprint 6 (2026-05-21) — Polymarket multi-agent LLM swarm
+## Sprint 6 (2026-05-21 → 22) — Polymarket multi-agent LLM swarm
 
 After four exhausted Kalshi theses, the pivot: instead of a closed-form model vs the order book, a swarm of LLM personas debates each market grounded in real-time intelligence, and a risk manager adjudicates + sizes. New self-contained package `src/polymarket_swarm/`, **independent of the Kalshi `phantom` package**.
 
@@ -58,22 +58,32 @@ After four exhausted Kalshi theses, the pivot: instead of a closed-form model vs
 - **LLM:** `OllamaLLMClient` — async POST to a local Ollama server's OpenAI-compatible `/v1/chat/completions`. Strips `<think>` blocks. Implemented against the documented API + mock tests; **needs a local `ollama run llama3` for a live run.**
 
 ### Status + how to run
-End-to-end runnable; **1320 tests, ruff clean**. The whole path is validated live *up to the local LLM* (Polymarket fetch + DDG gather + graceful Ollama-offline handling all confirmed by smoke). First real run is operator-driven:
+Fully built **and operator-run** (see Operator validation below); **1328 tests, ruff clean**. Three entry points: the library, the `scripts/run_swarm.py` CLI, and the MCP tool `run_market_swarm` (FastMCP stdio, `mcp_server.py`) — wiring to Hermes Agent is documented in [`docs/HERMES_INTEGRATION.md`](HERMES_INTEGRATION.md). To run:
 ```
-ollama run llama3            # in one terminal
-uv run python scripts/run_swarm.py --max-markets 3
+ollama run phi3                                  # local server + a CPU-friendly model
+uv run python scripts/run_swarm.py --model phi3
 ```
-Discovery focuses on **contested** markets: `SwarmConfig` band `[0.15, 0.85]` (skip near-resolved longshots) + `scan_limit=200` (page to scan) sliced to `max_markets` (most-liquid Polymarket markets are longshots, so we over-fetch then filter). Sizing is **paper Kelly** on a notional bankroll — `run_swarm` places NO orders (Polymarket order placement is unimplemented and unbuilt).
+Discovery focuses on **contested** markets: `SwarmConfig` band `[0.15, 0.85]` (skip near-resolved longshots) + `scan_limit` (page to scan) sliced to `max_markets` (default 20; most-liquid Polymarket markets are longshots, so over-fetch then filter). Per-market prior/swarm/edge rows append to `data/swarm_runs/swarm_edges.csv`. Sizing is **paper Kelly** on a notional bankroll — `run_swarm` places NO orders (Polymarket order placement is unimplemented and unbuilt).
 
 ### Build chronology (Sprint 6 commits)
-`e6bf56c` scaffold → `34e2ead` PolymarketClient (live) → `9d2d183` uncertainty band → `721529a` IntelligenceGatherer → `25fc95a` AnalystSwarm → `277f88f` RiskManager adjudicator → `f4925bc` free DDG+Ollama adapters → `6730a52` run_swarm entry point + scan_limit fix.
+`e6bf56c` scaffold → `34e2ead` PolymarketClient (live) → `9d2d183` uncertainty band → `721529a` IntelligenceGatherer → `25fc95a` AnalystSwarm → `277f88f` RiskManager adjudicator → `f4925bc` free DDG+Ollama adapters → `6730a52` run_swarm entry point + scan_limit fix → `c943aa8` MCP server (FastMCP) → `ead8975` Hermes integration guide → `e411819` wide-survey defaults + edge-distribution log.
 
-**Recurring discipline:** verify-then-implement against every real external API (Gamma, ddgs) before coding; the operator pasted parallel reimplementations four times (two `LiveExecutionGuard`, two comparators, one free-stack monolith) — each was declined in favor of integrating the *idea* into the tested architecture (the monolith's wrong even-money Kelly + first-number-grab parser are why). Live smokes caught real bugs (the `scan_limit`/`max_markets` conflation).
+**Recurring discipline:** verify-then-implement against every real external API (Gamma, ddgs, FastMCP) before coding; the operator pasted parallel reimplementations *five* times (two `LiveExecutionGuard`, two comparators, one free-stack monolith, one MCP skeleton) — each declined in favor of integrating the *idea* into the tested architecture (the monolith's wrong even-money Kelly + first-number-grab parser; the MCP skeleton's bare `run_stdio_async()` coroutine that never starts the server). Live smokes caught real bugs (the `scan_limit`/`max_markets` conflation).
+
+### Operator validation (2026-05-21 → 22)
+First real end-to-end runs on local Ollama (no API keys), operator-driven on Windows.
+
+- **Works end-to-end on a free local stack.** llama3 then phi3: real Polymarket discovery → DuckDuckGo gather → 2-round debate → adjudication → sizing → printed + CSV-logged decisions.
+- **The adjudicator stays CALIBRATED — the headline win.** Every swarm probability is a small, evidence-proportioned nudge off the market prior (first llama3 run: 0.185→0.235, 0.255→0.295, 0.179→0.205), no wild swings to 0/1; rationales are coherent ("Bull plausible but lacks concrete evidence; Bear more convincing"). The exact opposite of the Kalshi B-prefix failure, which *manufactured* edges — here the swarm correctly declines when it can't beat the market.
+- **All PASS so far (0 actionable).** Edges (+0.025…+0.050) sit at/under the 0.05 min-edge gate, so nothing trades. On efficient, liquid markets that is *correct*, but it makes the approach inherently low-frequency.
+- **🟡 Possible Bull-lean.** The first 3 (llama3) were all `swarm > prior`. Could be llama3 optimism, an architectural bias (Bull winning adjudication by default), or n=3 noise — under investigation (rerunning on phi3; pooling the edge CSV).
+- **Market structure:** only ~6 contested liquid markets exist at a time (band + $5k liq), regardless of scan depth → the survey is naturally low-frequency, so the sample must be **pooled across runs/days**.
+- **Verdict so far: infra ✅, calibration discipline ✅, alpha ❓ (unproven — it has never traded).** A much healthier start than any Kalshi thesis reached, but a start, not a green light.
 
 ### Next
-1. **First real Ollama run** (operator) — exercises debate + adjudication quality.
-2. **MCP server** (`mcp_server.py`) — expose `run_market_swarm` to Hermes Agent (in progress).
-3. Refinements: bounded concurrency in `run_once`; LLM-condensed `summary` in the gatherer; recency-biased search.
+1. **Pool the edge distribution** (`run_swarm.py --model phi3` over several days → `data/swarm_runs/swarm_edges.csv`). The `EDGE DISTRIBUTION` block (mean signed edge + swarm >/=/< prior split) settles whether the Bull-lean is systemic (→ prompt-engineer the personas/adjudicator) or noise.
+2. **Eventually a swarm-calibration study** — log swarm probabilities, compare to resolved outcomes (the `diagnose_decay` analog). The only thing that proves alpha.
+3. Refinements: bounded concurrency in `run_once`; LLM-condensed `summary`; recency-biased search.
 
 ## Sprint 5 Day 9 (2026-05-21) — OOS A/B OVERTURNS THE BUILD VERDICT: B-prefix alpha is dead live
 
