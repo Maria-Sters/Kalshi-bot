@@ -140,18 +140,32 @@ class AnalystArgument:
 
 
 @dataclass(frozen=True, slots=True)
-class DebateTranscript:
-    """The Bull-vs-Bear exchange for one market.
+class DebateRound:
+    """One round of the debate: the Bull and Bear arguments for that round.
 
-    For the skeleton this holds the final argument from each side plus the
-    round count; a multi-round design can later promote `bull`/`bear` to
-    per-round lists without changing downstream consumers.
+    `number` is 1-based: round 1 is opening statements, rounds 2+ are
+    rebuttals (each persona poking holes in the opponent's prior argument).
+    """
+
+    number: int
+    bull: AnalystArgument
+    bear: AnalystArgument
+
+
+@dataclass(frozen=True, slots=True)
+class DebateTranscript:
+    """The full Bull-vs-Bear exchange for one market.
+
+    `bull`/`bear` are the FINAL (latest, post-rebuttal) argument from each
+    side - what the risk manager primarily weighs. `exchanges` is the
+    per-round history (opening, rebuttal, ...) for audit + richer
+    adjudication; `len(exchanges)` is the number of rounds run.
     """
 
     market_id: str
     bull: AnalystArgument
     bear: AnalystArgument
-    rounds: int = 1
+    exchanges: tuple[DebateRound, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
