@@ -172,3 +172,30 @@ def test_write_edge_log_appends_with_single_header(tmp_path: Path) -> None:
     assert "R1" in text and "R2" in text  # both runs appended
     lines = [ln for ln in text.splitlines() if ln.strip()]
     assert len(lines) == 3  # header + 2 data rows
+
+
+def test_evaluate_all_skips_failures_and_keeps_survivors() -> None:
+    import asyncio
+
+    class _FlakyEngine:
+        def __init__(self, fail_ids: set[str]) -> None:
+            self.fail_ids = fail_ids
+
+        async def evaluate_market(self, market: BinaryMarket) -> SwarmDecision:
+            if market.market_id in self.fail_ids:
+                raise RuntimeError("All connection attempts failed")
+            return _mk_decision(market_id=market.market_id)
+
+    markets = [
+        BinaryMarket(
+            market_id=str(i), question=f"Q{i}", slug="s",
+            yes_price=0.3, no_price=0.7, end_date_iso="",
+        )
+        for i in range(3)
+    ]
+    # market "1" fails mid-survey; "0" and "2" must still come through.
+    decisions, failures = asyncio.run(
+        rs._evaluate_all(_FlakyEngine({"1"}), markets),  # type: ignore[arg-type]
+    )
+    assert failures == 1
+    assert [d.market.market_id for d in decisions] == ["0", "2"]

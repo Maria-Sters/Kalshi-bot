@@ -183,6 +183,34 @@ def _print_report(decisions: list[SwarmDecision]) -> None:
     print(f"  actionable:    {int(dist['actionable'])}  (|edge| >= min-edge)")
 
 
+async def _evaluate_all(
+    engine: PolymarketSwarmEngine, markets: list,
+) -> tuple[list[SwarmDecision], int]:
+    """Evaluate each market, SKIPPING (not aborting) on a per-market error.
+
+    A single flaky local-LLM call (transient Ollama hiccup, timeout) must not
+    discard the whole survey - so failures are caught, logged, and counted,
+    and the survivors are returned for persisting/reporting. Returns
+    (decisions, failure_count).
+    """
+    decisions: list[SwarmDecision] = []
+    failures = 0
+    for i, market in enumerate(markets, start=1):
+        print(f"[{i}/{len(markets)}] {market.question[:60]} ...", flush=True)
+        try:
+            decision = await engine.evaluate_market(market)
+        except Exception as exc:  # one bad market != a failed run
+            failures += 1
+            print(f"        -> SKIPPED ({type(exc).__name__}: {str(exc)[:70]})",
+                  flush=True)
+            continue
+        decisions.append(decision)
+        a = decision.assessment
+        print(f"        -> {a.action.value.upper()} "
+              f"(swarm P={a.final_probability:.2f}, edge {a.edge:+.3f})", flush=True)
+    return decisions, failures
+
+
 async def run(args: argparse.Namespace) -> int:
     engine, client, llm = _build_engine(args)
     try:
@@ -203,26 +231,27 @@ async def run(args: argparse.Namespace) -> int:
             return 0
         print(f"  {len(markets)} to evaluate via Ollama '{args.model}' "
               f"({args.rounds}-round debate each). This can take a few minutes...\n")
-        decisions: list[SwarmDecision] = []
-        for i, market in enumerate(markets, start=1):
-            print(f"[{i}/{len(markets)}] {market.question[:60]} ...", flush=True)
-            decision = await engine.evaluate_market(market)
-            decisions.append(decision)
-            a = decision.assessment
-            print(f"        -> {a.action.value.upper()} "
-                  f"(swarm P={a.final_probability:.2f}, edge {a.edge:+.3f})", flush=True)
-        if args.out:
+        decisions, failures = await _evaluate_all(engine, markets)
+        # Persist + report whatever SUCCEEDED, even if some markets failed -
+        # a transient hiccup must not throw away the rest of the survey.
+        if decisions and args.out:
             run_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             _write_edge_log(
                 Path(args.out), [_decision_row(run_utc, d) for d in decisions],
             )
         _print_report(decisions)
-        if args.out:
+        if decisions and args.out:
             print(f"\nEdge log appended -> {args.out}  "
                   f"(pool runs to grow the sample for the Bull-lean check).")
-        return 0
-    except Exception as exc:  # surface a friendly hint for the common case
-        print(f"\nRun failed: {exc}", file=sys.stderr)
+        if failures:
+            print(f"\n{failures} market(s) skipped on errors - likely transient "
+                  f"Ollama hiccups; re-run to fill them in.")
+            if not decisions:
+                print(f"Is the local Ollama server running? Try: ollama run "
+                      f"{args.model}", file=sys.stderr)
+        return 0 if decisions else 1
+    except Exception as exc:  # fetch / setup failure (not a single market)
+        print(f"\nRun failed (fetch/setup): {exc}", file=sys.stderr)
         print(f"Is the local Ollama server running? Try:  ollama run {args.model}",
               file=sys.stderr)
         return 1
