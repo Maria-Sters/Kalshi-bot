@@ -105,3 +105,59 @@ def test_analyze_market_error_returns_friendly_message(monkeypatch) -> None:
     out = asyncio.run(mcp_server._analyze_market("M1", "Will X?", 0.30))
     assert "Error executing swarm analysis" in out
     assert "ollama run" in out  # friendly Ollama hint
+
+
+# -------------------- run_topic_sweep --------------------
+
+
+class _FakeSweepEngine:
+    def __init__(self, result) -> None:
+        self._result = result
+
+    async def run_once(self):
+        if isinstance(self._result, Exception):
+            raise self._result
+        return self._result
+
+
+def test_format_sweep_with_decisions() -> None:
+    decisions = [
+        _decision(market_id="A", final_p=0.40, edge=0.10, action=TradeAction.BUY_YES),
+        _decision(market_id="B", final_p=0.20, edge=-0.10, action=TradeAction.BUY_NO),
+    ]
+    out = mcp_server._format_sweep("iran", decisions)
+    assert "TOPIC SWEEP: iran" in out
+    assert "2 contested market" in out
+    assert "EDGE DISTRIBUTION" in out
+    assert "n=2" in out
+    assert "swarm>prior=1" in out and "swarm<prior=1" in out
+
+
+def test_format_sweep_empty() -> None:
+    out = mcp_server._format_sweep("nonexistent", [])
+    assert "TOPIC SWEEP: nonexistent" in out
+    assert "No contested markets" in out
+
+
+def test_topic_sweep_happy_path(monkeypatch) -> None:
+    decisions = [_decision(market_id="A", edge=0.10)]
+    monkeypatch.setattr(
+        mcp_server, "_build_engine",
+        lambda topic=None: (_FakeSweepEngine(decisions), _Closable(), _Closable()),
+    )
+    out = asyncio.run(mcp_server._topic_sweep("iran"))
+    assert "TOPIC SWEEP: iran" in out
+    assert "EDGE DISTRIBUTION" in out
+
+
+def test_topic_sweep_error_returns_friendly_message(monkeypatch) -> None:
+    monkeypatch.setattr(
+        mcp_server, "_build_engine",
+        lambda topic=None: (
+            _FakeSweepEngine(RuntimeError("All connection attempts failed")),
+            _Closable(), _Closable(),
+        ),
+    )
+    out = asyncio.run(mcp_server._topic_sweep("iran"))
+    assert "Error running topic sweep" in out
+    assert "ollama run" in out

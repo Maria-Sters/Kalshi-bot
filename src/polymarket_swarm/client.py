@@ -149,6 +149,7 @@ class PolymarketClient:
         min_liquidity_usd: float = 0.0,
         min_yes_price: float = 0.0,
         max_yes_price: float = 1.0,
+        topic: str | None = None,
     ) -> list[BinaryMarket]:
         """Return active binary YES/NO markets, highest-volume first.
 
@@ -157,9 +158,13 @@ class PolymarketClient:
         `min_liquidity_usd` or whose YES price falls outside
         `[min_yes_price, max_yes_price]` (the price band defaults to a no-op
         0..1 so the client stays general; the swarm narrows it to focus on
-        contested markets). `limit` is the API page size; client-side
-        filtering means the result may be shorter than `limit`. Returns `[]`
-        if nothing qualifies; raises on transport / non-2xx errors.
+        contested markets). When `topic` is given, keeps only markets whose
+        question OR slug contains it (case-insensitive substring) - a
+        strictly-local niche filter, since Gamma exposes no usable native
+        tags on this endpoint (`tag_slug` is silently ignored). `limit` is
+        the API page size; client-side filtering means the result may be
+        shorter than `limit`. Returns `[]` if nothing qualifies; raises on
+        transport / non-2xx errors.
         """
         params: dict[str, Any] = {
             "active": "true",
@@ -172,6 +177,7 @@ class PolymarketClient:
         resp.raise_for_status()
         data = resp.json()
         rows = data if isinstance(data, list) else []
+        topic_lc = topic.strip().lower() if topic else None
         markets: list[BinaryMarket] = []
         for raw in rows:
             if not isinstance(raw, dict) or not _is_active(raw):
@@ -180,6 +186,11 @@ class PolymarketClient:
             if market is None or market.liquidity_usd < min_liquidity_usd:
                 continue
             if not min_yes_price <= market.yes_price <= max_yes_price:
+                continue
+            if topic_lc is not None and (
+                topic_lc not in market.question.lower()
+                and topic_lc not in market.slug.lower()
+            ):
                 continue
             markets.append(market)
         return markets

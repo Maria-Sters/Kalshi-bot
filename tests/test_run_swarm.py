@@ -36,6 +36,7 @@ def test_parse_args_defaults() -> None:
     assert a.max_markets == 20          # wide survey default
     assert a.scan_limit == 500          # scan deep to find contested markets
     assert a.out == "data/swarm_runs/swarm_edges.csv"
+    assert a.topic is None              # no niche filter by default
     assert a.min_yes_price == 0.15
     assert a.max_yes_price == 0.85
     assert a.rounds == 2
@@ -58,13 +59,14 @@ def test_parse_args_overrides() -> None:
 
 def test_build_engine_wires_config_and_free_providers() -> None:
     a = rs._parse_args([
-        "--max-markets", "7", "--scan-limit", "120",
+        "--max-markets", "7", "--scan-limit", "120", "--topic", "bitcoin",
         "--min-yes-price", "0.2", "--max-yes-price", "0.8",
         "--rounds", "3", "--bankroll-usd", "250", "--model", "phi3",
     ])
     engine, _client, llm = rs._build_engine(a)
     assert engine.config.max_markets == 7
     assert engine.config.scan_limit == 120
+    assert engine.config.topic == "bitcoin"
     assert engine.config.min_yes_price == 0.2
     assert engine.config.max_yes_price == 0.8
     assert engine.swarm.rounds == 3
@@ -132,7 +134,7 @@ def test_edge_distribution_flags_directional_lean() -> None:
         _mk_decision(market_id="C", prior=0.50, swarm=0.40, action=TradeAction.BUY_NO),  # below
         _mk_decision(market_id="D", prior=0.20, swarm=0.20),                 # equal
     ]
-    d = rs._edge_distribution(decisions)
+    d = rs.edge_distribution(decisions)
     assert d["n"] == 4
     assert d["above"] == 2
     assert d["below"] == 1
@@ -142,7 +144,7 @@ def test_edge_distribution_flags_directional_lean() -> None:
 
 
 def test_edge_distribution_empty() -> None:
-    d = rs._edge_distribution([])
+    d = rs.edge_distribution([])
     assert d["n"] == 0
     assert d["mean_edge"] == 0.0
 

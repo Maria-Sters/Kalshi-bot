@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from polymarket_swarm.client import PolymarketClient
-from polymarket_swarm.engine import PolymarketSwarmEngine
+from polymarket_swarm.engine import PolymarketSwarmEngine, edge_distribution
 from polymarket_swarm.intelligence import IntelligenceGatherer
 from polymarket_swarm.models import SwarmConfig, SwarmDecision, TradeAction
 from polymarket_swarm.providers import DuckDuckGoSearchProvider, OllamaLLMClient
@@ -57,6 +57,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-liquidity-usd", type=float, default=5_000.0)
     p.add_argument("--min-yes-price", type=float, default=0.15)
     p.add_argument("--max-yes-price", type=float, default=0.85)
+    p.add_argument("--topic", default=None,
+                   help="Niche filter for sector A/B tests: only evaluate markets "
+                        "whose question/slug contains this (case-insensitive "
+                        "substring), e.g. --topic bitcoin / iran / election. "
+                        "Polymarket's native tags aren't exposed on the markets "
+                        "endpoint, so this is substring matching.")
     p.add_argument("--rounds", type=int, default=2, help="Debate rounds (opening + rebuttals).")
     p.add_argument("--max-results", type=int, default=4, help="Search results per market.")
     p.add_argument("--bankroll-usd", type=float, default=1_000.0)
@@ -73,6 +79,7 @@ def _config_from_args(args: argparse.Namespace) -> SwarmConfig:
         min_liquidity_usd=args.min_liquidity_usd,
         min_yes_price=args.min_yes_price,
         max_yes_price=args.max_yes_price,
+        topic=args.topic,
         bankroll_usd=args.bankroll_usd,
         kelly_multiplier=args.kelly_multiplier,
         max_kelly_fraction=args.max_kelly_fraction,
@@ -145,25 +152,6 @@ def _write_edge_log(path: Path, rows: list[dict[str, object]]) -> None:
         writer.writerows(rows)
 
 
-def _edge_distribution(decisions: list[SwarmDecision]) -> dict[str, float]:
-    """Signed edge (swarm - prior) summary. A persistently positive mean +
-    `above` >> `below` is the signature of a systemic Bull-lean."""
-    edges = [d.assessment.edge for d in decisions]
-    n = len(edges)
-    actionable = sum(
-        1 for d in decisions if d.assessment.action is not TradeAction.PASS
-    )
-    return {
-        "n": n,
-        "mean_edge": (sum(edges) / n) if n else 0.0,
-        "mean_abs_edge": (sum(abs(e) for e in edges) / n) if n else 0.0,
-        "above": sum(1 for e in edges if e > 0),
-        "below": sum(1 for e in edges if e < 0),
-        "equal": sum(1 for e in edges if e == 0),
-        "actionable": actionable,
-    }
-
-
 def _print_report(decisions: list[SwarmDecision]) -> None:
     actionable = [d for d in decisions if d.assessment.action is not TradeAction.PASS]
     print("\n" + "=" * 74)
@@ -172,7 +160,7 @@ def _print_report(decisions: list[SwarmDecision]) -> None:
     for decision in decisions:
         print(_format_decision(decision))
         print("-" * 74)
-    dist = _edge_distribution(decisions)
+    dist = edge_distribution(decisions)
     print("\nEDGE DISTRIBUTION (signed: swarm - prior):")
     print(f"  n:             {int(dist['n'])}")
     print(f"  mean edge:     {dist['mean_edge']:+.4f}   (persistently >0 => Bull-lean)")
@@ -214,20 +202,23 @@ async def _evaluate_all(
 async def run(args: argparse.Namespace) -> int:
     engine, client, llm = _build_engine(args)
     try:
+        topic_note = f", topic~'{args.topic}'" if args.topic else ""
         print(
             f"Fetching active contested markets "
             f"(YES in [{args.min_yes_price}, {args.max_yes_price}], "
-            f"liq >= ${args.min_liquidity_usd:,.0f})..."
+            f"liq >= ${args.min_liquidity_usd:,.0f}{topic_note})..."
         )
         candidates = await client.fetch_active_markets(
             limit=args.scan_limit,
             min_liquidity_usd=args.min_liquidity_usd,
             min_yes_price=args.min_yes_price,
             max_yes_price=args.max_yes_price,
+            topic=args.topic,
         )
         markets = candidates[: args.max_markets]
         if not markets:
-            print("No markets matched the filters. Widen the band or lower min-liquidity.")
+            print("No markets matched the filters. Widen the band, lower "
+                  "min-liquidity, or relax --topic.")
             return 0
         print(f"  {len(markets)} to evaluate via Ollama '{args.model}' "
               f"({args.rounds}-round debate each). This can take a few minutes...\n")

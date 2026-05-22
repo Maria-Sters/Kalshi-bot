@@ -72,11 +72,11 @@ mcp_servers:
     command: "C:/Users/Tulu/.local/bin/uv.exe"
     args: ["run", "--directory", "C:/Users/Tulu/projects/phantom-copy",
            "python", "-m", "polymarket_swarm.mcp_server"]
-    timeout: 600          # ~5 local LLM calls per analysis - give it minutes
-    connect_timeout: 30
-    # optional: run the swarm on a different/faster model than Hermes' brain
+    timeout: 1800         # a topic sweep is up to SWARM_MAX_MARKETS x ~5 LLM
+    connect_timeout: 30   # calls on a CPU model - give it lots of headroom
     env:
-      OLLAMA_MODEL: "llama3"
+      OLLAMA_MODEL: "phi3"      # faster on CPU for multi-market sweeps
+      SWARM_MAX_MARKETS: "8"    # cap the work per run_topic_sweep
 ```
 
 Three details that matter (verified on our side):
@@ -91,12 +91,16 @@ Three details that matter (verified on our side):
   + a 2-round Bull/Bear debate + adjudication on the local model. On CPU
   that's minutes; a short default timeout would kill it mid-debate.
 
-CLI equivalent (verify flags against `hermes mcp add --help`):
+**The exact `hermes mcp add` command** — run this in your terminal where
+`hermes` is on PATH. Absolute paths for `uv` + the project, on one line so it
+pastes into any shell. Verify the flag names against `hermes mcp add --help`
+(they can vary by version):
 ```
-hermes mcp add polymarket_swarm \
-  --command "C:/Users/Tulu/.local/bin/uv.exe" \
-  --args "run,--directory,C:/Users/Tulu/projects/phantom-copy,python,-m,polymarket_swarm.mcp_server"
+hermes mcp add polymarket_swarm --command "C:/Users/Tulu/.local/bin/uv.exe" --args "run,--directory,C:/Users/Tulu/projects/phantom-copy,python,-m,polymarket_swarm.mcp_server"
 ```
+This single server exposes BOTH tools (`run_market_swarm` + `run_topic_sweep`).
+Prefer the `config.yaml` block above when you need `timeout`/`env` (a topic
+sweep needs the long timeout), which the `add` flags may not cover.
 
 ## Step 4 — Reload and use
 
@@ -119,23 +123,46 @@ Suggested Allocation: $94.59 (half-Kelly on a $1,000 paper bankroll)
 Adjudicator Rationale: ...
 ```
 
+Or trigger an autonomous **sector sweep**:
+> Use `run_topic_sweep` with topic "iran".
+
+Hermes gets back every contested market in the niche + the aggregate:
+```
+--- TOPIC SWEEP: iran ---
+2 contested market(s) evaluated (half-Kelly on a $1,000 paper bankroll).
+
+  US x Iran permanent peace deal by May 31, 2026?
+    prior 0.185 -> swarm 0.235  edge +0.050  PASS  $0.00
+  Will the U.S. invade Iran before 2027?
+    prior 0.255 -> swarm 0.295  edge +0.040  PASS  $0.00
+
+EDGE DISTRIBUTION (signed: swarm - prior):
+  n=2  mean_edge=+0.0450  mean|edge|=0.0450
+  swarm>prior=2  swarm<prior=0  swarm=prior=0  actionable=0
+```
+
 ---
 
-## The tool
+## The tools
 
-`run_market_swarm(market_id: str, question: str, implied_yes_price: float) -> str`
-— runs the full debate + adjudication on the supplied market and returns the
-formatted summary above.
+- `run_market_swarm(market_id, question, implied_yes_price) -> str` — debate
+  one supplied market; returns the single-market summary above.
+- `run_topic_sweep(topic) -> str` — fetch every contested market whose
+  question/slug matches `topic` (case-insensitive substring), debate each
+  (resilient: a flaky market is skipped, not fatal), and return per-market
+  calls + the aggregate EDGE DISTRIBUTION. Bounded by `SWARM_MAX_MARKETS`.
 
-Tunable via the MCP server's `env:` block:
+Both are ANALYSIS ONLY (paper sizing, no orders). Tunable via the MCP
+server's `env:` block:
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OLLAMA_MODEL` | `llama3` | Model the swarm debates on |
+| `OLLAMA_MODEL` | `llama3` | Model the swarm debates on (`phi3` is faster) |
 | `OLLAMA_URL` | `http://localhost:11434/v1` | Local Ollama endpoint |
 | `SWARM_BANKROLL_USD` | `1000` | Notional bankroll for Kelly sizing |
 | `SWARM_ROUNDS` | `2` | Debate rounds (opening + rebuttal) |
 | `SWARM_MAX_RESULTS` | `4` | DuckDuckGo results per market |
+| `SWARM_MAX_MARKETS` | `10` | Max markets per `run_topic_sweep` |
 
 ## Gotchas
 

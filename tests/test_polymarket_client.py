@@ -166,6 +166,31 @@ def test_fetch_active_markets_band_defaults_are_noop() -> None:
     assert {m.market_id for m in markets} == {"LONG", "MID"}
 
 
+def test_fetch_active_markets_topic_filter() -> None:
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[
+            _row(market_id="IRAN", question="Will the U.S. invade Iran?",
+                 slug="us-invade-iran", prices='["0.30", "0.70"]'),
+            _row(market_id="BTC", question="Will Bitcoin hit $100k?",
+                 slug="bitcoin-100k", prices='["0.40", "0.60"]'),
+            _row(market_id="SLUGONLY", question="Will the index rise?",
+                 slug="crypto-index", prices='["0.50", "0.50"]'),
+        ])
+
+    client = _client(handler)
+    # matches the question (case-insensitive)
+    iran = asyncio.run(client.fetch_active_markets(topic="iran"))
+    assert [m.market_id for m in iran] == ["IRAN"]
+    # matches the slug even when the question lacks it; case-insensitive
+    crypto = asyncio.run(_client(handler).fetch_active_markets(topic="CRYPTO"))
+    assert [m.market_id for m in crypto] == ["SLUGONLY"]
+    # no topic -> no niche filter
+    allm = asyncio.run(_client(handler).fetch_active_markets())
+    assert {m.market_id for m in allm} == {"IRAN", "BTC", "SLUGONLY"}
+
+
 # -------------------- fetch_market --------------------
 
 

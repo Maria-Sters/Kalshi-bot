@@ -225,6 +225,9 @@ class SwarmConfig:
     # markets.
     min_yes_price: float = 0.15
     max_yes_price: float = 0.85
+    # Optional niche filter: only evaluate markets whose question/slug
+    # contains this (case-insensitive substring). None = all topics.
+    topic: str | None = None
     bankroll_usd: float = 0.0
     kelly_multiplier: float = 0.5  # fractional Kelly (half-Kelly default)
     max_kelly_fraction: float = 0.25  # never stake more than 25% on one bet

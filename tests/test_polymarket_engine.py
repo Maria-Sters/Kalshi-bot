@@ -104,6 +104,7 @@ def test_run_once_passes_discovery_knobs_to_client() -> None:
         config=SwarmConfig(
             min_yes_price=0.2, max_yes_price=0.8,
             max_markets=7, scan_limit=50, min_liquidity_usd=3000.0,
+            topic="iran",
         ),
     )
     decisions = asyncio.run(engine.run_once())
@@ -113,6 +114,7 @@ def test_run_once_passes_discovery_knobs_to_client() -> None:
     assert call["min_liquidity_usd"] == 3000.0
     assert call["min_yes_price"] == 0.2
     assert call["max_yes_price"] == 0.8
+    assert call["topic"] == "iran"
 
 
 def test_run_once_slices_candidates_to_max_markets() -> None:
@@ -124,3 +126,22 @@ def test_run_once_slices_candidates_to_max_markets() -> None:
 
 def test_run_once_empty_when_no_markets() -> None:
     assert asyncio.run(_engine([]).run_once()) == []
+
+
+def test_run_once_skips_failed_markets() -> None:
+    class _FlakySwarm(_FakeSwarm):
+        async def debate(self, context: MarketContext) -> DebateTranscript:
+            if context.market.market_id == "1":
+                raise RuntimeError("transient ollama hiccup")
+            return await super().debate(context)
+
+    markets = [_market(str(i)) for i in range(3)]
+    engine = PolymarketSwarmEngine(
+        client=_FakeClient(markets),  # type: ignore[arg-type]
+        gatherer=_FakeGatherer(),  # type: ignore[arg-type]
+        swarm=_FlakySwarm(),  # type: ignore[arg-type]
+        risk_manager=_FakeRisk(),  # type: ignore[arg-type]
+        config=SwarmConfig(max_markets=5),
+    )
+    decisions = asyncio.run(engine.run_once())
+    assert [d.market.market_id for d in decisions] == ["0", "2"]  # "1" skipped

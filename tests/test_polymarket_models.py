@@ -17,6 +17,7 @@ def test_swarm_config_default_uncertainty_band() -> None:
     assert c.max_yes_price == 0.85
     assert c.scan_limit == 200      # page size to scan, > max_markets
     assert c.max_markets == 25
+    assert c.topic is None          # no niche filter by default
 
 
 def test_swarm_config_rejects_invalid_scan_and_max() -> None:
