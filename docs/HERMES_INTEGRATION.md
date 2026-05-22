@@ -9,22 +9,25 @@ There are **two independent wirings**:
 1. **Hermes' own reasoning → local Ollama** (so the agent thinks on a local model).
 2. **Hermes → our MCP server** (so the agent can call `run_market_swarm`).
 
-> **⚠️ Verify the Hermes-side syntax against your installed version.** The
-> `config.yaml` keys below (`model:`, `mcp_servers:`, `timeout`, the
-> `hermes model` / `hermes mcp add` / `/reload-mcp` commands) are taken from
-> Hermes' published docs and may drift between releases. Check
-> `hermes --help`, `hermes mcp --help`, `hermes config --help`, and the
-> live docs. The **command/path details** (full `uv` path, `--directory`,
-> the `python -m` entry, the long timeout) are verified on our side and are
-> the parts that bite if wrong.
+> **⚠️ Verified end-to-end against Hermes Agent v0.14.0 (2026.5.16) on native
+> Windows.** Hermes-side syntax can still drift between releases — check
+> `hermes --help`, `hermes mcp --help`, and the live docs if yours differs.
+> The lesson we learned the hard way: **`hermes mcp add --args "a,b,c"` does
+> NOT split on commas in v0.14.0.** It stores the whole comma-string as a
+> *single* argument, so the spawned process becomes `uv "run,--directory,…"`
+> and `uv` dies with `unrecognized subcommand`. **Register by editing
+> `config.yaml` directly (Step 3), not via `hermes mcp add`.** The
+> command/path details (full `uv` path, `--directory`, the `python -m` entry,
+> the long timeout) are the parts that bite if wrong.
 
 ---
 
 ## Prerequisites
 
-- **Ollama** installed with a model pulled and the server running:
+- **Ollama** installed, the server running, and your model(s) pulled:
   ```
-  ollama run llama3
+  ollama run llama3        # Hermes' brain (Step 2)
+  ollama pull phi3         # the swarm's model — matches OLLAMA_MODEL in Step 3
   ```
   This serves an OpenAI-compatible API at `http://localhost:11434/v1`.
 - This repo present at `C:/Users/Tulu/projects/phantom-copy` with deps synced
@@ -36,8 +39,19 @@ There are **two independent wirings**:
 
 ## Step 1 — Install Hermes
 
-Follow the repo's installer. Windows is **early beta** (a PowerShell one-liner
-that bundles Git Bash / Python / Node / ffmpeg). Then run the wizard:
+On **native Windows** (early beta — the installer bundles uv, Python 3.11,
+Node, ripgrep, ffmpeg and a portable Git Bash; no admin needed), run in
+PowerShell:
+```
+iex (irm https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1)
+```
+On **Linux / macOS / WSL2**:
+```
+curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash
+```
+**Then open a NEW shell** — the installer adds `hermes` to PATH, but your
+current window won't see it until restarted (`hermes : not recognized` means
+you skipped this). Run the wizard:
 ```
 hermes setup
 ```
@@ -46,12 +60,18 @@ hermes setup
 
 Easiest path is the interactive picker (it writes the config for you):
 ```
-hermes model        # choose "Custom OpenAI-compatible endpoint"
-                    # base_url: http://localhost:11434/v1
-                    # model:    llama3
+hermes model   # there is NO "local Ollama" entry — the "Ollama Cloud" option
+               # is ollama.com, NOT local. Choose "Custom endpoint (enter URL
+               # manually)", then answer its prompts:
+               #   base_url: http://localhost:11434/v1
+               #   API key:  (blank / any dummy — local Ollama ignores it)
+               #   API mode: Chat Completions
+               #   model:    llama3:latest
 ```
-Equivalent `config.yaml` (`%USERPROFILE%\.hermes\config.yaml` on Windows;
-`~/.hermes/config.yaml` on Linux/macOS):
+Equivalent `config.yaml`. On **native Windows** the installer's `~/.hermes`
+resolves to `%LOCALAPPDATA%\hermes` — i.e.
+`C:\Users\<you>\AppData\Local\hermes\config.yaml`; on Linux / macOS / WSL2
+it's `~/.hermes/config.yaml`:
 ```yaml
 model:
   provider: custom
@@ -72,8 +92,9 @@ mcp_servers:
     command: "C:/Users/Tulu/.local/bin/uv.exe"
     args: ["run", "--directory", "C:/Users/Tulu/projects/phantom-copy",
            "python", "-m", "polymarket_swarm.mcp_server"]
-    timeout: 1800         # a topic sweep is up to SWARM_MAX_MARKETS x ~5 LLM
-    connect_timeout: 30   # calls on a CPU model - give it lots of headroom
+    enabled: true         # re-check after any `mcp add`: a failed probe sets it false
+    timeout: 1800         # per-tool-call cap (s); a sweep can run minutes on CPU
+    connect_timeout: 60   # initial-handshake cap (s); default 60
     env:
       OLLAMA_MODEL: "phi3"      # faster on CPU for multi-market sweeps
       SWARM_MAX_MARKETS: "8"    # cap the work per run_topic_sweep
@@ -91,21 +112,30 @@ Three details that matter (verified on our side):
   + a 2-round Bull/Bear debate + adjudication on the local model. On CPU
   that's minutes; a short default timeout would kill it mid-debate.
 
-**The exact `hermes mcp add` command** — run this in your terminal where
-`hermes` is on PATH. Absolute paths for `uv` + the project, on one line so it
-pastes into any shell. Verify the flag names against `hermes mcp add --help`
-(they can vary by version):
-```
-hermes mcp add polymarket_swarm --command "C:/Users/Tulu/.local/bin/uv.exe" --args "run,--directory,C:/Users/Tulu/projects/phantom-copy,python,-m,polymarket_swarm.mcp_server"
-```
 This single server exposes BOTH tools (`run_market_swarm` + `run_topic_sweep`).
-Prefer the `config.yaml` block above when you need `timeout`/`env` (a topic
-sweep needs the long timeout), which the `add` flags may not cover.
+
+> **Do not register this with `hermes mcp add`.** In v0.14.0 its
+> `--args "a,b,c"` flag does not split on commas — it saves the whole string
+> as ONE argument (the saved config shows a single `args:` item like
+> `- run,--directory,…,polymarket_swarm.mcp_server`), and `uv` then exits with
+> `unrecognized subcommand`. Use the `config.yaml` block above, where `args`
+> is a real YAML list — one element per line. If `mcp add` already wrote a
+> broken single-string entry, fix that entry in place and set `enabled: true`.
 
 ## Step 4 — Reload and use
 
+First confirm the server connects and exposes its tools. Run these at a normal
+shell — NOT inside the Hermes chat (type a shell command at the chat `>` and
+Hermes just *talks about* it):
 ```
-/reload-mcp         # inside a Hermes session (or just restart hermes)
+hermes mcp list                   # polymarket_swarm should be listed
+hermes mcp test polymarket_swarm  # should connect and show 2 tools
+```
+Then start (or restart) Hermes so it loads the server. A fresh `hermes` always
+re-reads `config.yaml`; `/reload-mcp` may also work inside a running session,
+but a restart is the sure thing:
+```
+hermes
 ```
 Then prompt Hermes, e.g.:
 > Use `run_market_swarm` to analyze market `POLY-1`,
