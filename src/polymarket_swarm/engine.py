@@ -93,6 +93,8 @@ class PolymarketSwarmEngine:
         markets = await self.client.fetch_active_markets(
             limit=self.config.max_markets,
             min_liquidity_usd=self.config.min_liquidity_usd,
+            min_yes_price=self.config.min_yes_price,
+            max_yes_price=self.config.max_yes_price,
         )
         decisions: list[SwarmDecision] = []
         for market in markets:

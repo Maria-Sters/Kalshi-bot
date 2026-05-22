@@ -136,6 +136,36 @@ def test_fetch_active_markets_empty_on_non_list() -> None:
     assert asyncio.run(_client(handler).fetch_active_markets()) == []
 
 
+def test_fetch_active_markets_price_band_filter() -> None:
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[
+            _row(market_id="LONG", prices='["0.01", "0.99"]'),  # drop: longshot
+            _row(market_id="MID", prices='["0.50", "0.50"]'),   # keep
+            _row(market_id="LOCK", prices='["0.99", "0.01"]'),  # drop: near-lock
+        ])
+
+    markets = asyncio.run(
+        _client(handler).fetch_active_markets(min_yes_price=0.15, max_yes_price=0.85)
+    )
+    assert [m.market_id for m in markets] == ["MID"]
+
+
+def test_fetch_active_markets_band_defaults_are_noop() -> None:
+    import asyncio
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[
+            _row(market_id="LONG", prices='["0.01", "0.99"]'),
+            _row(market_id="MID", prices='["0.50", "0.50"]'),
+        ])
+
+    # No band args -> default 0..1 -> keep both.
+    markets = asyncio.run(_client(handler).fetch_active_markets())
+    assert {m.market_id for m in markets} == {"LONG", "MID"}
+
+
 # -------------------- fetch_market --------------------
 
 

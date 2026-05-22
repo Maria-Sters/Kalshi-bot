@@ -192,13 +192,27 @@ class SwarmConfig:
     """Tunable knobs for one engine pass.
 
     Sizing knobs (bankroll/kelly/edge) are passed through to the
-    `RiskManager`; discovery knobs (max markets / min liquidity) gate which
-    markets the engine evaluates.
+    `RiskManager`; discovery knobs (max markets / min liquidity / the
+    uncertainty band) gate which markets the engine evaluates.
     """
 
     max_markets: int = 25
     min_liquidity_usd: float = 5_000.0
+    # Uncertainty band: only debate markets whose YES price sits in
+    # [min_yes_price, max_yes_price]. Near-resolved longshots/locks (e.g.
+    # 0.01 or 0.99) are effectively settled, so a Bull/Bear debate over them
+    # is wasted compute. Defaults focus the swarm on genuinely contested
+    # markets.
+    min_yes_price: float = 0.15
+    max_yes_price: float = 0.85
     bankroll_usd: float = 0.0
     kelly_multiplier: float = 0.5  # fractional Kelly (half-Kelly default)
     max_kelly_fraction: float = 0.25  # never stake more than 25% on one bet
     min_edge: float = 0.05  # require >=5pp model-vs-market edge to act
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.min_yes_price <= self.max_yes_price <= 1.0:
+            raise ValueError(
+                f"invalid uncertainty band: "
+                f"[{self.min_yes_price}, {self.max_yes_price}]"
+            )

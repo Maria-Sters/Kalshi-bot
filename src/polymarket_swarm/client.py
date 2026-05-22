@@ -147,15 +147,19 @@ class PolymarketClient:
         *,
         limit: int = 100,
         min_liquidity_usd: float = 0.0,
+        min_yes_price: float = 0.0,
+        max_yes_price: float = 1.0,
     ) -> list[BinaryMarket]:
         """Return active binary YES/NO markets, highest-volume first.
 
         Queries Gamma for `active=true, closed=false` ordered by volume,
         keeps only two-outcome YES/NO markets, and drops any below
-        `min_liquidity_usd`. `limit` is the API page size; non-binary and
-        thin markets are filtered client-side, so the result may be shorter
-        than `limit`. Returns `[]` if nothing qualifies; raises on transport
-        / non-2xx errors.
+        `min_liquidity_usd` or whose YES price falls outside
+        `[min_yes_price, max_yes_price]` (the price band defaults to a no-op
+        0..1 so the client stays general; the swarm narrows it to focus on
+        contested markets). `limit` is the API page size; client-side
+        filtering means the result may be shorter than `limit`. Returns `[]`
+        if nothing qualifies; raises on transport / non-2xx errors.
         """
         params: dict[str, Any] = {
             "active": "true",
@@ -174,6 +178,8 @@ class PolymarketClient:
                 continue
             market = parse_market(raw)
             if market is None or market.liquidity_usd < min_liquidity_usd:
+                continue
+            if not min_yes_price <= market.yes_price <= max_yes_price:
                 continue
             markets.append(market)
         return markets
