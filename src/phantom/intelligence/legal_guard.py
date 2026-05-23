@@ -76,8 +76,11 @@ def assess_basis_risk(
     """Ask the local LLM whether contracts A and B settle identically. Fail-safe."""
     prompt = _PROMPT.format(a=rules_a.strip()[:1500], b=rules_b.strip()[:1500])
     try:
-        r = httpx.post(url, json={"model": model, "prompt": prompt,
-                                  "stream": False, "format": "json"}, timeout=timeout)
+        # temperature=0 -> greedy/deterministic: the same contract pair must always get
+        # the same verdict (an advisory screen that flips run-to-run is untrustworthy).
+        r = httpx.post(url, json={"model": model, "prompt": prompt, "stream": False,
+                                  "format": "json", "options": {"temperature": 0}},
+                       timeout=timeout)
         r.raise_for_status()
         data = json.loads(r.json()["response"])
         return BasisRiskAssessment(

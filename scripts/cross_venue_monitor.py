@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import re
 import sys
 import time
@@ -36,7 +37,7 @@ from datetime import UTC, datetime
 
 import httpx
 
-from phantom.execution.auto_router import Divergence, ShadowRouter
+from phantom.execution.auto_router import DEFAULT_LEDGER, Divergence, ShadowRouter
 from phantom.intelligence.legal_guard import BasisRiskAssessment, assess_basis_risk
 
 KAL = "https://api.elections.kalshi.com/trade-api/v2"
@@ -206,7 +207,8 @@ def analyze(pairs: list[tuple], min_gap: float, top: int, max_spread: float) -> 
 
 
 def run_cycle(args: argparse.Namespace, router: ShadowRouter,
-              assessed: dict[tuple, BasisRiskAssessment], cycle: int) -> None:
+              assessed_events: dict[str, BasisRiskAssessment],
+              seen_leads: set[tuple], cycle: int) -> None:
     with httpx.Client(timeout=30.0, headers={"User-Agent": "phantom-copy/monitor"}) as cl:
         kal_events = fetch_kalshi_events(cl, args.kalshi_pages)
         pm_events = fetch_pm_events(cl)
@@ -214,18 +216,24 @@ def run_cycle(args: argparse.Namespace, router: ShadowRouter,
     leads = _collect_leads(pairs, args.min_gap, args.max_spread)
     n_assess = n_new = 0
     for _ag, label, knm, kb, ka, pb, pa, days, krules, prules in leads:
-        keyid = (label, knm)
-        if keyid in assessed:
+        leadid = (label, knm)
+        if leadid in seen_leads:
             continue
-        if args.guard:
-            if n_assess >= args.max_assess:
-                continue  # respect per-cycle LLM budget; assess next cycle
-            a = assess_basis_risk(krules or f"{label}: {knm}",
-                                  prules or f"{label}: {knm}", model=args.model)
-            n_assess += 1
-        else:  # plumbing test only -- bypasses the advisory screen (still shadow/log)
-            a = BasisRiskAssessment(False, 1.0, "guard disabled (plumbing test)", ok=True)
-        assessed[keyid] = a
+        # Basis risk is an EVENT property (every outcome shares the settlement criteria),
+        # so assess it ONCE per event -- consistent verdicts AND far fewer LLM calls.
+        if label not in assessed_events:
+            if not args.guard:  # plumbing test only -- bypasses the advisory screen
+                assessed_events[label] = BasisRiskAssessment(
+                    False, 1.0, "guard disabled (plumbing test)", ok=True)
+            elif n_assess < args.max_assess:
+                assessed_events[label] = assess_basis_risk(
+                    krules or f"{label}: {knm}", prules or f"{label}: {knm}",
+                    model=args.model)
+                n_assess += 1
+            else:
+                continue  # event not yet assessed and per-cycle LLM budget spent
+        a = assessed_events[label]
+        seen_leads.add(leadid)
         n_new += 1
         router.evaluate(Divergence(label, knm, kb, ka, pb, pa, days,
                                    a.basis_risk, a.confidence, a.ok))
@@ -237,16 +245,45 @@ def run_cycle(args: argparse.Namespace, router: ShadowRouter,
 async def run_loop(args: argparse.Namespace) -> None:
     router = ShadowRouter(max_capital_usd=args.max_capital, min_net_edge=args.min_net_edge,
                           min_confidence=args.min_confidence)
-    assessed: dict[tuple, BasisRiskAssessment] = {}
+    assessed_events: dict[str, BasisRiskAssessment] = {}
+    seen_leads: set[tuple] = set()
     print(f"SHADOW pipeline: interval={args.interval}s guard={args.guard} "
           f"model={args.model} | LOG-ONLY, never fires.", file=sys.stderr)
     cycle = 0
     while True:
         cycle += 1
-        await asyncio.to_thread(run_cycle, args, router, assessed, cycle)
+        await asyncio.to_thread(run_cycle, args, router, assessed_events, seen_leads, cycle)
         if args.cycles and cycle >= args.cycles:
             break
         await asyncio.sleep(args.interval)
+
+
+def report_ledger(path) -> int:
+    """Summarize the shadow ledger: would-be trades + hypothetical (upper-bound) PnL."""
+    if not path.is_file():
+        print(f"No shadow ledger at {path}. Run `--loop` first to populate it.")
+        return 0
+    trades = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()
+              if ln.strip()]
+    if not trades:
+        print(f"Shadow ledger {path} is empty.")
+        return 0
+    total = sum(t["hypothetical_pnl"] for t in trades)
+    cap = sum(t["capital_usd"] for t in trades) or 1.0
+    by_event: dict[str, list] = {}
+    for t in trades:
+        rec = by_event.setdefault(t["event"], [0, 0.0])
+        rec[0] += 1
+        rec[1] += t["hypothetical_pnl"]
+    print(f"SHADOW LEDGER {path}  --  {len(trades)} would-be trades")
+    print(f"  hypothetical PnL (UPPER BOUND): ${total:+.2f} on ${cap:.2f} deployed "
+          f"({total / cap:+.1%}); ignores depth/leg-risk/slippage -> real is worse.")
+    print(f"  {'event':40s} {'n':>3s} {'hyp_pnl':>9s}")
+    for ev, (n, pnl) in sorted(by_event.items(), key=lambda kv: -kv[1][1]):
+        print(f"  {ev[:40]:40s} {n:3d} {pnl:+9.3f}")
+    print("\nThese are NOT real fills. The honest test: does this stay positive after real "
+          "depth, fees, and actual settlement? Run --loop for days and watch.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,8 +306,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-capital", type=float, default=10.0, help="Shadow $ per trade.")
     p.add_argument("--min-net-edge", type=float, default=0.01)
     p.add_argument("--min-confidence", type=float, default=0.70)
+    p.add_argument("--report", action="store_true",
+                   help="Summarize the shadow ledger (data/live/shadow_ledger.jsonl) and exit.")
     args = p.parse_args(argv)
 
+    if args.report:
+        return report_ledger(DEFAULT_LEDGER)
     if args.loop:
         asyncio.run(run_loop(args))
         return 0
